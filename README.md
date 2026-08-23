@@ -218,7 +218,15 @@ tilt again. Keep these four parameter groups separate:
   at an angle.
 - `body_lidar.yaml` is the physical body-to-LiDAR mounting transform and also
   determines the frontend output basis.
-- `base_to_ground_height` is a terrain-seed height, not a TF.
+- `ground_height_hint` is only a coarse startup hint for the terrain mapper,
+  not a TF. Before PCA succeeds, or while fitting keeps failing,
+  `/terrain/initial_ground_plane` shows a reference plane derived from the
+  current body pose and the hint. After PCA succeeds, the same topic switches
+  to the fitted plane. The hint plane is only an RViz visualization and never
+  starts ground propagation or obstacle extraction as if it were real ground.
+  The displayed patch remains centered under the moving body, while the
+  adopted body-to-ground height and initial fitted normal stay unchanged.
+  `adopted_height` in the logs is the actual result; the startup `hint` is not.
 - `map -> odom` is a global PGO correction, not a sensor extrinsic.
 
 The default launches automatically use the installed shared file, so the six

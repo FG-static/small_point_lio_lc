@@ -199,7 +199,13 @@ roll/pitch，不能确定 yaw。
   雷达到 IMU 标定外参。不能为了补偿整套雷达/IMU 的倾斜安装而修改
   `extrinsic_R`。
 - `body_lidar.yaml` 是车体到雷达的物理安装变换，同时决定前端输出坐标基准。
-- `base_to_ground_height` 是地形节点用于寻找脚下地面的几何高度，不是 TF。
+- `ground_height_hint` 是地形节点启动时搜索脚下地面的粗略高度，不是 TF；节点会在
+  `ground_height_search_half_range` 范围内完成 PCA 后锁定实际高度。PCA 成功前或拟合
+  失败时，`/terrain/initial_ground_plane` 显示由当前车体位姿和 hint 生成的参考平面；
+  PCA 成功后，同一话题自动切换为真实拟合平面。hint 平面只用于 RViz 可视化，不会
+  被当作真实地面启动传播或障碍提取。为便于持续观察，平面点云的中心会跟随当前
+  车体位置移动，但拟合成功后采用的车体离地高度和初始法向量不会因此改变。日志中的
+  `adopted_height` 才是最终采用高度，不能把启动回显中的 `hint` 当作拟合结果。
 - `map -> odom` 是 PGO 的全局轨迹修正，不是传感器安装外参。
 
 默认启动会自动使用安装后的共享文件，不再填写六个 launch 参数：

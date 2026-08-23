@@ -94,6 +94,7 @@ public:
     static void configureGroundSupport(TerrainMappingNode & node) {
 
         node.base_to_ground_height_ = 0.30;
+        node.ground_height_initialized_ = true;
         node.seed_radius_ = 0.80;
         node.seed_height_tolerance_ = 0.15;
         node.seed_min_cells_ = 3U;
@@ -106,6 +107,59 @@ public:
         node.pca_radius_ = 0.30;
         node.pca_min_cells_ = 8U;
         node.max_plane_residual_ = 0.05;
+    }
+
+    static void configureGroundInitialization(
+        TerrainMappingNode & node,
+        const double hint,
+        const double search_half_range
+    ) {
+
+        node.ground_height_hint_ = hint;
+        node.ground_height_search_half_range_ = search_half_range;
+        node.ground_init_fit_radius_ = 2.50;
+        node.ground_init_duration_sec_ = 0.0;
+        node.ground_layer_min_points_ = 1U;
+        node.ground_height_initialized_ = false;
+        node.base_to_ground_height_ = 0.0;
+        node.ground_initialization_start_stamp_ns_ = -1;
+        node.initial_ground_plane_valid_ = false;
+        node.pca_min_cells_ = 8U;
+        node.max_plane_residual_ = 0.05;
+    }
+
+    static bool groundHeightInitialized(const TerrainMappingNode & node) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        return node.ground_height_initialized_;
+    }
+
+    static double baseToGroundHeight(const TerrainMappingNode & node) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        return node.base_to_ground_height_;
+    }
+
+    static bool initialGroundPlaneValid(const TerrainMappingNode & node) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        return node.initial_ground_plane_valid_;
+    }
+
+    static TerrainPoint initialGroundPlaneAnchor(
+        const TerrainMappingNode & node
+    ) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        return node.initial_ground_plane_.anchor;
+    }
+
+    static std::size_t initialGroundPlaneSampleCount(
+        const TerrainMappingNode & node
+    ) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        return node.initial_ground_plane_.sample_count;
     }
 
     static void configureGroundFit(
@@ -553,6 +607,68 @@ TEST_F(TerrainMappingNodeTest, TimeResetClearsTerrainMap) {
     EXPECT_FALSE(TerrainMappingTestPeer::gridInitialized(*node));
     EXPECT_EQ(TerrainMappingTestPeer::observedCellCount(*node), 0U);
     EXPECT_EQ(TerrainMappingTestPeer::pendingCloudCount(*node), 0U);
+}
+
+TEST_F(TerrainMappingNodeTest, InitializesGroundHeightFromHintBand) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundInitialization(*node, 0.80, 0.30);
+    auto odom = makeOdom(0.0, 0.0);
+    odom.position_z = 1.0;
+    std::vector<TerrainPoint> filtered_points;
+
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makePlaneGrid(0.0F)),
+        odom,
+        filtered_points));
+
+    EXPECT_TRUE(TerrainMappingTestPeer::groundHeightInitialized(*node));
+    EXPECT_NEAR(TerrainMappingTestPeer::baseToGroundHeight(*node), 1.0, 1e-5);
+    EXPECT_TRUE(TerrainMappingTestPeer::initialGroundPlaneValid(*node));
+    EXPECT_GT(TerrainMappingTestPeer::supportCellCount(*node), 0U);
+
+    auto moved_odom = makeOdom(1.0, 0.0, 1200000000LL);
+    moved_odom.position_z = 1.0;
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makePlaneGrid(0.0F), 1200000000LL),
+        moved_odom,
+        filtered_points));
+    EXPECT_NEAR(
+        TerrainMappingTestPeer::initialGroundPlaneAnchor(*node).x,
+        1.0,
+        1e-5);
+    EXPECT_NEAR(
+        TerrainMappingTestPeer::initialGroundPlaneAnchor(*node).z,
+        0.0,
+        1e-5);
+}
+
+TEST_F(TerrainMappingNodeTest, DoesNotInitializeOutsideGroundHeightBand) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundInitialization(*node, 0.30, 0.10);
+    auto odom = makeOdom(0.0, 0.0);
+    odom.position_z = 1.0;
+    std::vector<TerrainPoint> filtered_points;
+
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makePlaneGrid(0.0F)),
+        odom,
+        filtered_points));
+
+    EXPECT_FALSE(TerrainMappingTestPeer::groundHeightInitialized(*node));
+    EXPECT_TRUE(TerrainMappingTestPeer::initialGroundPlaneValid(*node));
+    EXPECT_NEAR(
+        TerrainMappingTestPeer::initialGroundPlaneAnchor(*node).z,
+        0.70,
+        1e-5);
+    EXPECT_EQ(
+        TerrainMappingTestPeer::initialGroundPlaneSampleCount(*node),
+        0U);
+    EXPECT_EQ(TerrainMappingTestPeer::supportCellCount(*node), 0U);
 }
 
 // 测试从机器人种子传播平坦地面

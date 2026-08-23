@@ -42,6 +42,9 @@ TerrainMappingNode::TerrainMappingNode()
             rclcpp::QoS(1).reliable().transient_local());
     ground_cloud_publisher_ =
         create_publisher<CloudMsg>("/terrain/ground_cloud", 10);
+    initial_ground_plane_publisher_ = create_publisher<CloudMsg>(
+        "/terrain/initial_ground_plane",
+        rclcpp::QoS(1).reliable().transient_local());
     slope_map_publisher_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
         "/terrain/slope_map",
         rclcpp::QoS(1).reliable().transient_local());
@@ -67,10 +70,17 @@ TerrainMappingNode::TerrainMappingNode()
         recenter_distance_);
     RCLCPP_INFO(
         get_logger(),
-        "Ground support: base_height=%.3f seed_radius=%.2f "
+        "Ground initialization: hint=%.3f search=+/-%.2f radius=%.2f "
+        "wait=%.1fs",
+        ground_height_hint_,
+        ground_height_search_half_range_,
+        ground_init_fit_radius_,
+        ground_init_duration_sec_);
+    RCLCPP_INFO(
+        get_logger(),
+        "Ground support: seed_radius=%.2f "
         "seed_tolerance=%.2f max_slope=%.1f max_step=%.2f "
         "update_rate=%.1fHz hold=%.2fs",
-        base_to_ground_height_,
         seed_radius_,
         seed_height_tolerance_,
         propagation_max_slope_deg_,
@@ -151,9 +161,18 @@ void TerrainMappingNode::loadParams() {
     z_layer_merge_threshold_ = declare_parameter<double>(
         "z_layer_merge_threshold",
         z_layer_merge_threshold_);
-    base_to_ground_height_ = declare_parameter<double>(
-        "base_to_ground_height",
-        base_to_ground_height_);
+    ground_height_hint_ = declare_parameter<double>(
+        "ground_height_hint",
+        ground_height_hint_);
+    ground_height_search_half_range_ = declare_parameter<double>(
+        "ground_height_search_half_range",
+        ground_height_search_half_range_);
+    ground_init_fit_radius_ = declare_parameter<double>(
+        "ground_init_fit_radius",
+        ground_init_fit_radius_);
+    ground_init_duration_sec_ = declare_parameter<double>(
+        "ground_init_duration_sec",
+        ground_init_duration_sec_);
     seed_radius_ = declare_parameter<double>("seed_radius", seed_radius_);
     seed_height_tolerance_ = declare_parameter<double>(
         "seed_height_tolerance",
@@ -216,6 +235,9 @@ void TerrainMappingNode::loadParams() {
     publish_ground_cloud_ = declare_parameter<bool>(
         "publish_ground_cloud",
         publish_ground_cloud_);
+    publish_initial_ground_plane_ = declare_parameter<bool>(
+        "publish_initial_ground_plane",
+        publish_initial_ground_plane_);
     publish_slope_map_ = declare_parameter<bool>(
         "publish_slope_map",
         publish_slope_map_);
@@ -263,12 +285,33 @@ void TerrainMappingNode::loadParams() {
             "z_layer_merge_threshold must be positive; using 0.10 m");
         z_layer_merge_threshold_ = 0.10;
     }
-    if (!std::isfinite(base_to_ground_height_) ||
-        base_to_ground_height_ < 0.0) {
+    if (!std::isfinite(ground_height_hint_) ||
+        ground_height_hint_ <= 0.0) {
         RCLCPP_WARN(
             get_logger(),
-            "base_to_ground_height must not be negative; using 0.0 m");
-        base_to_ground_height_ = 0.0;
+            "ground_height_hint must be positive; using 0.30 m");
+        ground_height_hint_ = 0.30;
+    }
+    if (!std::isfinite(ground_height_search_half_range_) ||
+        ground_height_search_half_range_ <= 0.0) {
+        RCLCPP_WARN(
+            get_logger(),
+            "ground_height_search_half_range must be positive; using 0.40 m");
+        ground_height_search_half_range_ = 0.40;
+    }
+    if (!std::isfinite(ground_init_fit_radius_) ||
+        ground_init_fit_radius_ <= 0.0) {
+        RCLCPP_WARN(
+            get_logger(),
+            "ground_init_fit_radius must be positive; using 2.50 m");
+        ground_init_fit_radius_ = 2.50;
+    }
+    if (!std::isfinite(ground_init_duration_sec_) ||
+        ground_init_duration_sec_ < 0.0) {
+        RCLCPP_WARN(
+            get_logger(),
+            "ground_init_duration_sec must not be negative; using 2.0 s");
+        ground_init_duration_sec_ = 2.0;
     }
     if (!std::isfinite(seed_radius_) || seed_radius_ <= 0.0) {
         RCLCPP_WARN(get_logger(), "seed_radius must be positive; using 0.80 m");
@@ -407,12 +450,7 @@ void TerrainMappingNode::loadParams() {
     if (odom_frame_.empty()) odom_frame_ = "odom";
     if (base_frame_.empty()) base_frame_ = "base_link";
 
-    if (base_to_ground_height_ == 0.0) {
-        RCLCPP_WARN(
-            get_logger(),
-            "Ground support propagation is disabled until "
-            "base_to_ground_height is set");
-    }
+    resetGroundInitializationLocked();
 }
 
 void TerrainMappingNode::onCloud(const CloudMsg::ConstSharedPtr msg) {
@@ -694,12 +732,16 @@ bool TerrainMappingNode::processSynchronizedCloud(
             std::size_t seed_count = 0U;
             std::size_t support_count = 0U;
             TerrainPoint expected_ground;
-            updateGroundSupportLocked(
-                matched_odom,
-                seed_count,
-                support_count,
-                expected_ground);
-            const std::size_t ground_fit_count = updateGroundFitsLocked();
+            std::size_t ground_fit_count = 0U;
+            if (updateGroundInitializationLocked(matched_odom)) {
+
+                updateGroundSupportLocked(
+                    matched_odom,
+                    seed_count,
+                    support_count,
+                    expected_ground);
+                ground_fit_count = updateGroundFitsLocked();
+            }
             const std::size_t active_support_count =
                 static_cast<std::size_t>(std::count_if(
                     terrain_grid_.cbegin(),
@@ -707,25 +749,28 @@ bool TerrainMappingNode::processSynchronizedCloud(
                     [](const TerrainCell &cell) {
                         return cell.support_valid;
                     }));
-            if (base_to_ground_height_ > 0.0) {
+            if (ground_height_initialized_) {
 
                 if (seed_count == 0U) {
 
                     RCLCPP_WARN_THROTTLE(
                         get_logger(), *get_clock(), 2000,
                         "No ground seed near expected point [%.2f %.2f %.2f]; "
-                        "holding=%zu fitted=%zu",
+                        "adopted_height=%.3f holding=%zu fitted=%zu",
                         expected_ground.x,
                         expected_ground.y,
                         expected_ground.z,
+                        base_to_ground_height_,
                         active_support_count,
                         ground_fit_count);
                 } else {
 
                     RCLCPP_INFO_THROTTLE(
                         get_logger(), *get_clock(), 2000,
-                        "Ground support: expected_z=%.3f seeds=%zu "
+                        "Ground support: adopted_height=%.3f expected_z=%.3f "
+                        "seeds=%zu "
                         "connected=%zu active=%zu fitted=%zu",
+                        base_to_ground_height_,
                         expected_ground.z,
                         seed_count,
                         support_count,
@@ -788,6 +833,7 @@ void TerrainMappingNode::resetTerrainGrid() {
     terrain_origin_y_ = 0.0;
     terrain_grid_initialized_ = false;
     last_ground_update_stamp_ns_ = -1;
+    resetGroundInitializationLocked();
 }
 
 void TerrainMappingNode::recenterTerrainGridLocked(
@@ -942,19 +988,10 @@ void TerrainMappingNode::updateZLayersLocked(TerrainCell &cell, float z) {
     layer.max_z = std::max(layer.max_z, z);
 }
 
-/**
- * @brief 根据里程计计算预期地面点位置。
- * @param odom 里程计样本。
- * @param expected_ground 计算得到的地面点位置。
- * @return 计算成功返回 true，否则返回 false。
- */
-bool TerrainMappingNode::computeExpectedGroundPoint(
+bool TerrainMappingNode::computeBaseZAxis(
     const OdomSample &odom,
-    TerrainPoint &expected_ground
+    TerrainPoint &base_z_axis
 ) const {
-
-    if (base_to_ground_height_ <= 0.0)
-        return false;
 
     const double norm = std::sqrt(
         odom.orientation_x * odom.orientation_x +
@@ -968,16 +1005,323 @@ bool TerrainMappingNode::computeExpectedGroundPoint(
     const double y = odom.orientation_y / norm;
     const double z = odom.orientation_z / norm;
     const double w = odom.orientation_w / norm;
-    const double rotation_xz = 2.0 * (x * z + w * y);
-    const double rotation_yz = 2.0 * (y * z - w * x);
-    const double rotation_zz = 1.0 - 2.0 * (x * x + y * y);
+    base_z_axis.x = static_cast<float>(2.0 * (x * z + w * y));
+    base_z_axis.y = static_cast<float>(2.0 * (y * z - w * x));
+    base_z_axis.z = static_cast<float>(1.0 - 2.0 * (x * x + y * y));
+    return std::isfinite(base_z_axis.x) &&
+        std::isfinite(base_z_axis.y) &&
+        std::isfinite(base_z_axis.z);
+}
+
+/**
+ * @brief 拟合启动阶段的地面平面，并估计 base_link 到地面的高度。
+ *
+ * 计算流程（所有向量均为 odom 系）：
+ *
+ * 1. 由四元数求机体 Z 轴方向 base_z（旋转矩阵第三列，见 computeBaseZAxis）。
+ *
+ * 2. 由 ground_height_hint 猜测机器人脚下地面点：
+ *        hinted_ground = base_position - ground_height_hint * base_z
+ *
+ * 3. 只在 hinted_ground 水平距离 ground_init_fit_radius 内的格子中采样：
+ *    对每个格子的每个 Z 层，计算该层沿机体 Z 轴到机器人的距离：
+ *        height_along_base_z = base_z · (base_position - point)
+ *    与猜测高度的偏差：
+ *        difference = |height_along_base_z - ground_height_hint|
+ *    只保留：层点数足够、位于机器人下方（height_along_base_z > 0）、
+ *    偏差在 ground_height_search_half_range 内、且是本格最接近 hint 的层；
+ *    每个格子最多贡献一个地面候选样本 (center_x, center_y, layer.center_z)。
+ *
+ * 4. 对全部候选样本做 PCA：
+ *        centroid = (1/N) · Σ sample_i
+ *        cov      = (1/N) · Σ (sample_i - centroid)(sample_i - centroid)^T
+ *    协方差最小特征值对应的特征向量即平面法向量 normal（法向量 z<0 时取反）。
+ *
+ * 5. 平面质量校验：
+ *        slope_deg = atan2(√(nx² + ny²), nz)         必须 ≤ propagation_max_slope_deg
+ *        residual  = √(最大(0, 最小特征值))            必须 ≤ max_plane_residual
+ *
+ * 6. 求 base_link 沿 base_z 到拟合平面的距离：
+ *        base_height = normal · (base_position - centroid) / (normal · base_z)
+ *    要求 base_height > 0，且 |base_height - ground_height_hint| 不超过搜索半宽。
+ *
+ * 7. 输出平面参数：锚点 = base_position - base_height * base_z，
+ *    并把 base_height 写入 base_to_ground_height_ 完成初始化。
+ *
+ * @param odom 当前里程计样本。
+ * @param plane 拟合得到的初始地面平面。
+ * @param candidate_count 参与拟合的候选样本数量（诊断用）。
+ * @return 拟合成功返回 true，否则返回 false。
+ */
+bool TerrainMappingNode::fitInitialGroundPlaneLocked(
+    const OdomSample &odom,
+    InitialGroundPlane &plane,
+    std::size_t &candidate_count
+) const {
+
+    candidate_count = 0U;
+    TerrainPoint base_z_axis;
+    if (!computeBaseZAxis(odom, base_z_axis))
+        return false;
+
+    const Eigen::Vector3d base_position(
+        odom.position_x,
+        odom.position_y,
+        odom.position_z);
+    const Eigen::Vector3d base_z(
+        base_z_axis.x,
+        base_z_axis.y,
+        base_z_axis.z);
+    const Eigen::Vector3d hinted_ground =
+        base_position - ground_height_hint_ * base_z;
+
+    std::vector<Eigen::Vector3d> samples;
+    samples.reserve(terrain_grid_.size());
+    for (std::size_t index = 0U; index < terrain_grid_.size(); ++index) {
+
+        const std::size_t grid_x = index % terrain_grid_width_cells_;
+        const std::size_t grid_y = index / terrain_grid_width_cells_;
+        const double center_x = terrain_origin_x_ +
+            (static_cast<double>(grid_x) + 0.5) * resolution_;
+        const double center_y = terrain_origin_y_ +
+            (static_cast<double>(grid_y) + 0.5) * resolution_;
+        if (std::hypot(
+                center_x - hinted_ground.x(),
+                center_y - hinted_ground.y()) > ground_init_fit_radius_)
+            continue;
+
+        const auto &cell = terrain_grid_[index];
+        double best_difference = std::numeric_limits<double>::infinity();
+        double selected_z = 0.0;
+        // 搜索每个栅格每层候选筛选出适合进入拟合采样候选
+        for (std::size_t layer_index = 0U;
+             layer_index < cell.z_layer_count;
+             ++layer_index) {
+
+            const auto &layer = cell.z_layers[layer_index];
+            if (layer.point_count < ground_layer_min_points_)
+                continue;
+
+            const Eigen::Vector3d point(center_x, center_y, layer.center_z);
+            const double height_along_base_z =
+                base_z.dot(base_position - point);
+            const double difference = std::abs(
+                height_along_base_z - ground_height_hint_);
+            if (height_along_base_z <= 0.0 ||
+                difference > ground_height_search_half_range_ ||
+                difference >= best_difference)
+                continue;
+
+            best_difference = difference;
+            selected_z = layer.center_z;
+        }
+        if (std::isfinite(best_difference))
+            samples.emplace_back(center_x, center_y, selected_z);
+    }
+
+    candidate_count = samples.size();
+    if (samples.size() < pca_min_cells_)
+        return false;
+
+    Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+    for (const auto &sample : samples)
+        centroid += sample;
+    centroid /= static_cast<double>(samples.size());
+
+    Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
+    for (const auto &sample : samples) {
+
+        const Eigen::Vector3d centered = sample - centroid;
+        covariance.noalias() += centered * centered.transpose();
+    }
+    covariance /= static_cast<double>(samples.size());
+
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(covariance);
+    if (solver.info() != Eigen::Success)
+        return false;
+
+    const Eigen::Vector3d eigenvalues = solver.eigenvalues();
+    if (!eigenvalues.allFinite() || eigenvalues[1] <= 1e-8)
+        return false;
+
+    Eigen::Vector3d normal = solver.eigenvectors().col(0);
+    if (!normal.allFinite())
+        return false;
+    if (normal.z() < 0.0)
+        normal = -normal;
+
+    constexpr double kPi = 3.14159265358979323846;
+    const double slope_deg = std::atan2(
+        std::hypot(normal.x(), normal.y()), normal.z()) * 180.0 / kPi;
+    const double residual = std::sqrt(std::max(0.0, eigenvalues[0]));
+    if (!std::isfinite(slope_deg) ||
+        slope_deg > propagation_max_slope_deg_ ||
+        !std::isfinite(residual) ||
+        residual > max_plane_residual_)
+        return false;
+
+    const double denominator = normal.dot(base_z);
+    if (!std::isfinite(denominator) || denominator <= 1e-3)
+        return false;
+
+    const double base_height = normal.dot(base_position - centroid) /
+        denominator;
+    if (!std::isfinite(base_height) || base_height <= 0.0 ||
+        std::abs(base_height - ground_height_hint_) >
+            ground_height_search_half_range_)
+        return false;
+
+    // 计算拟合平面的锚点和法线
+    const Eigen::Vector3d anchor = base_position - base_height * base_z;
+    plane.centroid = {
+        static_cast<float>(centroid.x()),
+        static_cast<float>(centroid.y()),
+        static_cast<float>(centroid.z())};
+    plane.normal = {
+        static_cast<float>(normal.x()),
+        static_cast<float>(normal.y()),
+        static_cast<float>(normal.z())};
+    plane.anchor = {
+        static_cast<float>(anchor.x()),
+        static_cast<float>(anchor.y()),
+        static_cast<float>(anchor.z())};
+    plane.residual = residual;
+    plane.base_height = base_height;
+    plane.sample_count = samples.size();
+    plane.stamp_ns = odom.stamp_ns;
+    return true;
+}
+
+bool TerrainMappingNode::updateGroundInitializationLocked(
+    const OdomSample &odom
+) {
+
+    TerrainPoint base_z_axis;
+    const bool base_z_valid = computeBaseZAxis(odom, base_z_axis);
+    if (ground_height_initialized_) {
+
+        // 只移动可视化平面的中心；锁定的高度和拟合法向量保持不变。
+        if (base_z_valid) {
+
+            initial_ground_plane_.anchor = {
+                static_cast<float>(
+                    odom.position_x - base_to_ground_height_ * base_z_axis.x),
+                static_cast<float>(
+                    odom.position_y - base_to_ground_height_ * base_z_axis.y),
+                static_cast<float>(
+                    odom.position_z - base_to_ground_height_ * base_z_axis.z)};
+            initial_ground_plane_.stamp_ns = odom.stamp_ns;
+        }
+        return true;
+    }
+
+    // 拟合完成前先发布 hint 参考平面，便于在 RViz 中检查搜索高度。
+    // 该平面只用于可视化，不会写入实际地面高度或启动后续传播。
+    if (base_z_valid) {
+
+        InitialGroundPlane hint_plane;
+        hint_plane.normal = base_z_axis;
+        hint_plane.anchor = {
+            static_cast<float>(
+                odom.position_x - ground_height_hint_ * base_z_axis.x),
+            static_cast<float>(
+                odom.position_y - ground_height_hint_ * base_z_axis.y),
+            static_cast<float>(
+                odom.position_z - ground_height_hint_ * base_z_axis.z)};
+        hint_plane.centroid = hint_plane.anchor;
+        hint_plane.base_height = ground_height_hint_;
+        hint_plane.sample_count = 0U;
+        hint_plane.stamp_ns = odom.stamp_ns;
+        initial_ground_plane_ = hint_plane;
+        initial_ground_plane_valid_ = true;
+    }
+
+    if (ground_initialization_start_stamp_ns_ < 0 ||
+        odom.stamp_ns < ground_initialization_start_stamp_ns_) {
+        ground_initialization_start_stamp_ns_ = odom.stamp_ns;
+    }
+
+    const auto wait_ns = static_cast<std::int64_t>(std::llround(
+        ground_init_duration_sec_ * 1.0e9));
+    const auto elapsed_ns =
+        odom.stamp_ns - ground_initialization_start_stamp_ns_;
+    if (elapsed_ns < wait_ns) {
+
+        RCLCPP_INFO_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "Ground initialization PENDING: collecting %.1f / %.1f s; "
+            "hint=%.3f is visualization/search only, adopted=none",
+            static_cast<double>(elapsed_ns) * 1.0e-9,
+            ground_init_duration_sec_,
+            ground_height_hint_);
+        return false;
+    }
+
+    InitialGroundPlane plane;
+    std::size_t candidate_count = 0U;
+    if (!fitInitialGroundPlaneLocked(odom, plane, candidate_count)) {
+
+        RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "Ground initialization FAILED (will retry): candidates=%zu "
+            "hint=%.3f search=+/-%.3f adopted=none",
+            candidate_count,
+            ground_height_hint_,
+            ground_height_search_half_range_);
+        return false;
+    }
+
+    base_to_ground_height_ = plane.base_height;
+    ground_height_initialized_ = true;
+    initial_ground_plane_ = plane;
+    initial_ground_plane_valid_ = true;
+    RCLCPP_INFO(
+        get_logger(),
+        "Ground initialization SUCCEEDED: hint=%.3f adopted_height=%.3f "
+        "cells=%zu residual=%.3f normal=[%.3f %.3f %.3f]",
+        ground_height_hint_,
+        base_to_ground_height_,
+        plane.sample_count,
+        plane.residual,
+        plane.normal.x,
+        plane.normal.y,
+        plane.normal.z);
+    return true;
+}
+
+void TerrainMappingNode::resetGroundInitializationLocked() {
+
+    base_to_ground_height_ = 0.0;
+    ground_initialization_start_stamp_ns_ = -1;
+    ground_height_initialized_ = false;
+    initial_ground_plane_valid_ = false;
+    initial_ground_plane_ = InitialGroundPlane{};
+}
+
+/**
+ * @brief 根据里程计计算预期地面点位置。
+ * @param odom 里程计样本。
+ * @param expected_ground 计算得到的地面点位置。
+ * @return 计算成功返回 true，否则返回 false。
+ */
+bool TerrainMappingNode::computeExpectedGroundPoint(
+    const OdomSample &odom,
+    TerrainPoint &expected_ground
+) const {
+
+    if (!ground_height_initialized_ || base_to_ground_height_ <= 0.0)
+        return false;
+
+    TerrainPoint base_z_axis;
+    if (!computeBaseZAxis(odom, base_z_axis))
+        return false;
 
     expected_ground.x = static_cast<float>(
-        odom.position_x - base_to_ground_height_ * rotation_xz);
+        odom.position_x - base_to_ground_height_ * base_z_axis.x);
     expected_ground.y = static_cast<float>(
-        odom.position_y - base_to_ground_height_ * rotation_yz);
+        odom.position_y - base_to_ground_height_ * base_z_axis.y);
     expected_ground.z = static_cast<float>(
-        odom.position_z - base_to_ground_height_ * rotation_zz);
+        odom.position_z - base_to_ground_height_ * base_z_axis.z);
     return std::isfinite(expected_ground.x) &&
         std::isfinite(expected_ground.y) &&
         std::isfinite(expected_ground.z);
@@ -1548,6 +1892,69 @@ void TerrainMappingNode::expireObstacleEvidenceLocked(
     }
 }
 
+void TerrainMappingNode::publishInitialGroundPlane(
+    const CloudMsg &source_cloud
+) {
+
+    if (!publish_initial_ground_plane_ || !initial_ground_plane_publisher_)
+        return;
+
+    InitialGroundPlane plane;
+    {
+        std::lock_guard<std::mutex> lock(terrain_mutex_);
+        if (!initial_ground_plane_valid_ ||
+            std::abs(initial_ground_plane_.normal.z) <= 1e-6F)
+            return;
+        plane = initial_ground_plane_;
+    }
+
+    std::vector<TerrainPoint> plane_points;
+    const double spacing = std::max(0.10, resolution_);
+    const double radius_squared =
+        ground_init_fit_radius_ * ground_init_fit_radius_;
+    for (double offset_y = -ground_init_fit_radius_;
+         offset_y <= ground_init_fit_radius_ + 1e-9;
+         offset_y += spacing) {
+
+        for (double offset_x = -ground_init_fit_radius_;
+             offset_x <= ground_init_fit_radius_ + 1e-9;
+             offset_x += spacing) {
+
+            if (offset_x * offset_x + offset_y * offset_y > radius_squared)
+                continue;
+            const double z = static_cast<double>(plane.anchor.z) -
+                (static_cast<double>(plane.normal.x) * offset_x +
+                 static_cast<double>(plane.normal.y) * offset_y) /
+                    static_cast<double>(plane.normal.z);
+            plane_points.push_back({
+                static_cast<float>(plane.anchor.x + offset_x),
+                static_cast<float>(plane.anchor.y + offset_y),
+                static_cast<float>(z)});
+        }
+    }
+
+    CloudMsg plane_cloud;
+    plane_cloud.header = source_cloud.header;
+    plane_cloud.header.frame_id = odom_frame_;
+    sensor_msgs::PointCloud2Modifier modifier(plane_cloud);
+    modifier.setPointCloud2FieldsByString(1, "xyz");
+    modifier.resize(plane_points.size());
+    sensor_msgs::PointCloud2Iterator<float> iter_x(plane_cloud, "x");
+    sensor_msgs::PointCloud2Iterator<float> iter_y(plane_cloud, "y");
+    sensor_msgs::PointCloud2Iterator<float> iter_z(plane_cloud, "z");
+    for (const auto &point : plane_points) {
+
+        *iter_x = point.x;
+        *iter_y = point.y;
+        *iter_z = point.z;
+        ++iter_x;
+        ++iter_y;
+        ++iter_z;
+    }
+    plane_cloud.is_dense = true;
+    initial_ground_plane_publisher_->publish(plane_cloud);
+}
+
 void TerrainMappingNode::publishDebugOutputs(
     const CloudMsg &source_cloud,
     const std::vector<TerrainPoint> &filtered_points,
@@ -1581,6 +1988,8 @@ void TerrainMappingNode::publishDebugOutputs(
 
     if (!publish_maps)
         return;
+
+    publishInitialGroundPlane(source_cloud);
 
     // 发布观测地图
     if (publish_observed_map_ && observed_map_publisher_) {

@@ -21,10 +21,15 @@ terrain_mapping_node:
     min_point_range: 0.30
     z_layer_merge_threshold: 0.10
 
-    # 地面种子和支撑面传播。
-    # 必须替换为 base_link 原点沿底盘负 Z 方向到地面的实测距离。
-    # 保持为 0.0 时，节点会安全禁用地面传播。
-    base_to_ground_height: 1.52 # 0.05
+    # 启动地面拟合。hint 只需接近 base_link 沿负 Z 到地面的距离。
+    # 节点先在 hint +/- search_half_range 内累计 Z 层，再用 PCA 锁定真实高度。
+    # 拟合成功前，initial_ground_plane 话题只把 hint 显示为参考平面。
+    ground_height_hint: 0.52
+    ground_height_search_half_range: 0.6
+    ground_init_fit_radius: 2.50
+    ground_init_duration_sec: 2.0
+
+    # 地面种子和支撑面传播。以下严格阈值在启动拟合成功后使用。
     seed_radius: 1.50
     seed_height_tolerance: 0.15
     seed_min_cells: 3
@@ -62,6 +67,7 @@ terrain_mapping_node:
     publish_observed_map: true
     publish_ground_candidate_map: true
     publish_ground_cloud: true
+    publish_initial_ground_plane: true
     publish_slope_map: true
     publish_obstacle_cloud: true
     publish_obstacle_map: true

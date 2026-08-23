@@ -99,6 +99,17 @@ private:
         OdomSample odom;
     };
 
+    // 启动阶段的 hint 参考平面或拟合成功后的真实地面平面。
+    struct InitialGroundPlane {
+        TerrainPoint centroid;
+        TerrainPoint normal;
+        TerrainPoint anchor;
+        double residual{0.0};
+        double base_height{0.0};
+        std::size_t sample_count{0U};
+        std::int64_t stamp_ns{-1};
+    };
+
     void loadParams();
 
     // 输入回调和时间匹配接口。
@@ -127,6 +138,15 @@ private:
         std::size_t &cell_index) const;
     void insertTerrainPointLocked(const TerrainPoint &point);
     void updateZLayersLocked(TerrainCell &cell, float z);
+    bool computeBaseZAxis(
+        const OdomSample &odom,
+        TerrainPoint &base_z_axis) const;
+    bool fitInitialGroundPlaneLocked(
+        const OdomSample &odom,
+        InitialGroundPlane &plane,
+        std::size_t &candidate_count) const;
+    bool updateGroundInitializationLocked(const OdomSample &odom);
+    void resetGroundInitializationLocked();
     bool computeExpectedGroundPoint(
         const OdomSample &odom,
         TerrainPoint &expected_ground) const;
@@ -153,6 +173,7 @@ private:
         const CloudMsg &source_cloud,
         const std::vector<TerrainPoint> &filtered_points,
         bool publish_maps);
+    void publishInitialGroundPlane(const CloudMsg &source_cloud);
 
     rclcpp::Subscription<CloudMsg>::SharedPtr cloud_sub_;
     rclcpp::Subscription<OdomMsg>::SharedPtr odom_sub_;
@@ -162,6 +183,7 @@ private:
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
         ground_candidate_map_publisher_;
     rclcpp::Publisher<CloudMsg>::SharedPtr ground_cloud_publisher_;
+    rclcpp::Publisher<CloudMsg>::SharedPtr initial_ground_plane_publisher_;
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
         slope_map_publisher_;
     rclcpp::Publisher<CloudMsg>::SharedPtr obstacle_cloud_publisher_;
@@ -191,6 +213,10 @@ private:
     double self_filter_radius_{0.30};
     double min_point_range_{0.30};
     double z_layer_merge_threshold_{0.10};
+    double ground_height_hint_{0.30};
+    double ground_height_search_half_range_{0.40};
+    double ground_init_fit_radius_{2.50};
+    double ground_init_duration_sec_{2.0};
     double base_to_ground_height_{0.0};
     double seed_radius_{0.80};
     double seed_height_tolerance_{0.15};
@@ -214,10 +240,15 @@ private:
     std::int64_t ground_support_hold_time_ns_{500000000LL};
     std::int64_t obstacle_hold_time_ns_{500000000LL};
     std::int64_t last_ground_update_stamp_ns_{-1};
+    std::int64_t ground_initialization_start_stamp_ns_{-1};
+    bool ground_height_initialized_{false};
+    bool initial_ground_plane_valid_{false};
+    InitialGroundPlane initial_ground_plane_;
     bool publish_filtered_cloud_{true};
     bool publish_observed_map_{true};
     bool publish_ground_candidate_map_{true};
     bool publish_ground_cloud_{true};
+    bool publish_initial_ground_plane_{true};
     bool publish_slope_map_{true};
     bool publish_obstacle_cloud_{true};
     bool publish_obstacle_map_{true};
