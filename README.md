@@ -229,6 +229,16 @@ tilt again. Keep these four parameter groups separate:
   `adopted_height` in the logs is the actual result; the startup `hint` is not.
 - `map -> odom` is a global PGO correction, not a sensor extrinsic.
 
+### Local traversability map
+
+The terrain node publishes `/terrain/traversability_map` as a
+`nav_msgs/OccupancyGrid`. This first version only combines the existing local
+ground, slope, and obstacle results. Cells without reliable ground remain
+`-1`; confirmed obstacles or slopes at `lethal_slope_deg` become `100`; other
+valid ground is mapped to `0~99` between `preferred_slope_deg` and
+`lethal_slope_deg`. The node performs no obstacle inflation and this topic is
+not yet implemented as a Nav2 costmap plugin.
+
 The default launches automatically use the installed shared file, so the six
 scalar launch arguments are no longer required:
 

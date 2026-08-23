@@ -182,6 +182,24 @@ public:
         node.obstacle_hold_time_ns_ = 500000000LL;
     }
 
+    static void configureTraversability(
+        TerrainMappingNode & node,
+        const double preferred_slope_deg,
+        const double lethal_slope_deg
+    ) {
+
+        node.preferred_slope_deg_ = preferred_slope_deg;
+        node.lethal_slope_deg_ = lethal_slope_deg;
+    }
+
+    static std::int8_t traversabilityCost(
+        const TerrainMappingNode & node,
+        const TerrainCell & cell
+    ) {
+
+        return node.computeTraversabilityCost(cell);
+    }
+
     static bool gridInitialized(const TerrainMappingNode & node) {
 
         std::lock_guard<std::mutex> lock(node.terrain_mutex_);
@@ -1146,6 +1164,29 @@ TEST_F(TerrainMappingNodeTest, ExpiresStaleObstacleEvidence) {
     const auto cell = TerrainMappingTestPeer::cellAt(*node, 0.85, 0.05);
     ASSERT_TRUE(cell.has_value());
     EXPECT_EQ(cell->obstacle_point_count, 0U);
+}
+
+TEST_F(TerrainMappingNodeTest, ComputesSimpleTraversabilityCosts) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureTraversability(*node, 10.0, 25.0);
+
+    TerrainCell cell;
+    EXPECT_EQ(TerrainMappingTestPeer::traversabilityCost(*node, cell), -1);
+
+    cell.ground_valid = true;
+    cell.slope_deg = 0.0F;
+    EXPECT_EQ(TerrainMappingTestPeer::traversabilityCost(*node, cell), 0);
+
+    cell.slope_deg = 17.5F;
+    EXPECT_EQ(TerrainMappingTestPeer::traversabilityCost(*node, cell), 25);
+
+    cell.slope_deg = 25.0F;
+    EXPECT_EQ(TerrainMappingTestPeer::traversabilityCost(*node, cell), 100);
+
+    cell.slope_deg = 0.0F;
+    cell.obstacle_valid = true;
+    EXPECT_EQ(TerrainMappingTestPeer::traversabilityCost(*node, cell), 100);
 }
 
 }  // namespace small_point_lio_map_tools

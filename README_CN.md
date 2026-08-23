@@ -208,6 +208,14 @@ roll/pitch，不能确定 yaw。
   `adopted_height` 才是最终采用高度，不能把启动回显中的 `hint` 当作拟合结果。
 - `map -> odom` 是 PGO 的全局轨迹修正，不是传感器安装外参。
 
+### 局部综合可通行图
+
+地形节点发布 `/terrain/traversability_map`（`nav_msgs/OccupancyGrid`）。第一版只
+组合已经得到的局部地面、坡度和障碍物：没有可靠地面的格子保持 `-1`，确认障碍或
+坡度达到 `lethal_slope_deg` 的格子为 `100`，其余有效地面依据
+`preferred_slope_deg` 到 `lethal_slope_deg` 的区间映射为 `0~99`。本节点不进行
+障碍膨胀，也尚未把该话题实现成 Nav2 costmap 插件。
+
 默认启动会自动使用安装后的共享文件，不再填写六个 launch 参数：
 
 ```bash

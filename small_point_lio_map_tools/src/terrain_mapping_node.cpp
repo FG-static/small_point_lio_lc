@@ -53,6 +53,10 @@ TerrainMappingNode::TerrainMappingNode()
     obstacle_map_publisher_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
         "/terrain/obstacle_map",
         rclcpp::QoS(1).reliable().transient_local());
+    traversability_map_publisher_ =
+        create_publisher<nav_msgs::msg::OccupancyGrid>(
+            "/terrain/traversability_map",
+            rclcpp::QoS(1).reliable().transient_local());
 
     RCLCPP_INFO(
         get_logger(),
@@ -102,6 +106,11 @@ TerrainMappingNode::TerrainMappingNode()
         min_obstacle_points_,
         obstacle_ground_search_radius_,
         obstacle_hold_time_sec_);
+    RCLCPP_INFO(
+        get_logger(),
+        "Traversability: preferred_slope=%.1f deg lethal_slope=%.1f deg",
+        preferred_slope_deg_,
+        lethal_slope_deg_);
 }
 
 void TerrainMappingNode::loadParams() {
@@ -223,6 +232,12 @@ void TerrainMappingNode::loadParams() {
     slope_visualization_max_deg_ = declare_parameter<double>(
         "slope_visualization_max_deg",
         slope_visualization_max_deg_);
+    preferred_slope_deg_ = declare_parameter<double>(
+        "preferred_slope_deg",
+        preferred_slope_deg_);
+    lethal_slope_deg_ = declare_parameter<double>(
+        "lethal_slope_deg",
+        lethal_slope_deg_);
     publish_filtered_cloud_ = declare_parameter<bool>(
         "publish_filtered_cloud",
         publish_filtered_cloud_);
@@ -247,6 +262,9 @@ void TerrainMappingNode::loadParams() {
     publish_obstacle_map_ = declare_parameter<bool>(
         "publish_obstacle_map",
         publish_obstacle_map_);
+    publish_traversability_map_ = declare_parameter<bool>(
+        "publish_traversability_map",
+        publish_traversability_map_);
 
     if (!std::isfinite(resolution_) || resolution_ <= 0.0) {
         RCLCPP_WARN(get_logger(), "resolution must be positive; using 0.10 m");
@@ -431,6 +449,24 @@ void TerrainMappingNode::loadParams() {
             get_logger(),
             "slope_visualization_max_deg must be in (0, 90]; using 25 deg");
         slope_visualization_max_deg_ = 25.0;
+    }
+    if (!std::isfinite(preferred_slope_deg_) ||
+        preferred_slope_deg_ < 0.0 ||
+        preferred_slope_deg_ >= 90.0) {
+        RCLCPP_WARN(
+            get_logger(),
+            "preferred_slope_deg must be in [0, 90); using 10 deg");
+        preferred_slope_deg_ = 10.0;
+    }
+    if (!std::isfinite(lethal_slope_deg_) ||
+        lethal_slope_deg_ <= preferred_slope_deg_ ||
+        lethal_slope_deg_ > 90.0) {
+        lethal_slope_deg_ = std::min(90.0, preferred_slope_deg_ + 15.0);
+        RCLCPP_WARN(
+            get_logger(),
+            "lethal_slope_deg must exceed preferred_slope_deg and be at "
+            "most 90 deg; using %.1f deg",
+            lethal_slope_deg_);
     }
     ground_update_period_ns_ = std::max<std::int64_t>(
         1LL,
@@ -1892,6 +1928,32 @@ void TerrainMappingNode::expireObstacleEvidenceLocked(
     }
 }
 
+// 将单格的地面、坡度和障碍结果合成为 OccupancyGrid 代价。
+std::int8_t TerrainMappingNode::computeTraversabilityCost(
+    const TerrainCell &cell
+) const {
+
+    if (cell.obstacle_valid)
+        return 100;
+    if (!cell.ground_valid || !std::isfinite(cell.slope_deg))
+        return -1;
+    if (cell.slope_deg >= lethal_slope_deg_)
+        return 100;
+    if (cell.slope_deg <= preferred_slope_deg_)
+        return 0;
+
+    const double ratio = std::clamp(
+        (static_cast<double>(cell.slope_deg) - preferred_slope_deg_) /
+            (lethal_slope_deg_ - preferred_slope_deg_),
+        0.0,
+        1.0);
+    const long cost = std::clamp(
+        std::lround(ratio * ratio * 99.0),
+        1L,
+        99L);
+    return static_cast<std::int8_t>(cost);
+}
+
 void TerrainMappingNode::publishInitialGroundPlane(
     const CloudMsg &source_cloud
 ) {
@@ -2227,6 +2289,40 @@ void TerrainMappingNode::publishDebugOutputs(
             }
         }
         obstacle_map_publisher_->publish(obstacle_map);
+    }
+
+    // 发布综合可通行性地图。
+    if (publish_traversability_map_ && traversability_map_publisher_) {
+
+        nav_msgs::msg::OccupancyGrid traversability_map;
+        {
+            std::lock_guard<std::mutex> lock(terrain_mutex_);
+            if (!terrain_grid_initialized_)
+                return;
+
+            traversability_map.header = source_cloud.header;
+            traversability_map.header.frame_id = odom_frame_;
+            traversability_map.info.resolution =
+                static_cast<float>(resolution_);
+            traversability_map.info.width = static_cast<std::uint32_t>(
+                terrain_grid_width_cells_);
+            traversability_map.info.height = static_cast<std::uint32_t>(
+                terrain_grid_height_cells_);
+            traversability_map.info.origin.position.x = terrain_origin_x_;
+            traversability_map.info.origin.position.y = terrain_origin_y_;
+            traversability_map.info.origin.orientation.w = 1.0;
+            traversability_map.data.assign(
+                terrain_grid_.size(),
+                static_cast<std::int8_t>(-1));
+            for (std::size_t index = 0U;
+                 index < terrain_grid_.size();
+                 ++index) {
+
+                traversability_map.data[index] =
+                    computeTraversabilityCost(terrain_grid_[index]);
+            }
+        }
+        traversability_map_publisher_->publish(traversability_map);
     }
 }
 

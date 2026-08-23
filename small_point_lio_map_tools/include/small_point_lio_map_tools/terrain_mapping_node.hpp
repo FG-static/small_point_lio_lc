@@ -164,6 +164,7 @@ private:
         const TerrainPoint &point,
         std::int64_t stamp_ns);
     void expireObstacleEvidenceLocked(std::int64_t stamp_ns);
+    std::int8_t computeTraversabilityCost(const TerrainCell &cell) const;
     bool selectLayerNearHeight(
         const TerrainCell &cell,
         float reference_z,
@@ -189,6 +190,8 @@ private:
     rclcpp::Publisher<CloudMsg>::SharedPtr obstacle_cloud_publisher_;
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
         obstacle_map_publisher_;
+    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
+        traversability_map_publisher_;
 
     mutable std::mutex sync_mutex_;
     std::deque<OdomSample> odom_buffer_;
@@ -236,6 +239,8 @@ private:
     std::size_t min_obstacle_points_{3U};
     double obstacle_hold_time_sec_{0.50};
     double slope_visualization_max_deg_{25.0};
+    double preferred_slope_deg_{10.0};
+    double lethal_slope_deg_{25.0};
     std::int64_t ground_update_period_ns_{100000000LL};
     std::int64_t ground_support_hold_time_ns_{500000000LL};
     std::int64_t obstacle_hold_time_ns_{500000000LL};
@@ -252,6 +257,7 @@ private:
     bool publish_slope_map_{true};
     bool publish_obstacle_cloud_{true};
     bool publish_obstacle_map_{true};
+    bool publish_traversability_map_{true};
 
     std::string cloud_topic_{"/cloud_registered"};
     std::string odom_topic_{"/Odometry"};

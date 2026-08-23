@@ -62,12 +62,18 @@ terrain_mapping_node:
     # 仅控制坡度调试图的灰度映射，不修改内部真实坡度。
     slope_visualization_max_deg: 25.0
 
-    # 当前阶段的调试输出。
-    publish_filtered_cloud: true
+    # 综合可通行代价：舒适坡度内为 0，达到致命坡度时为 100。
+    # 两者之间按简单的二次曲线映射到 1~99。
+    preferred_slope_deg: 10.0 # 舒适坡度
+    lethal_slope_deg: 25.0 # 致命坡度
+
+    # 输出开关。
+    publish_filtered_cloud: false
     publish_observed_map: true
     publish_ground_candidate_map: true
-    publish_ground_cloud: true
+    publish_ground_cloud: false
     publish_initial_ground_plane: true
     publish_slope_map: true
-    publish_obstacle_cloud: true
+    publish_obstacle_cloud: false
     publish_obstacle_map: true
+    publish_traversability_map: true
