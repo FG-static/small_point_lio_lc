@@ -200,6 +200,68 @@ public:
         return node.computeTraversabilityCost(cell);
     }
 
+    static void configureCoveredCandidates(
+        TerrainMappingNode & node,
+        const std::size_t ceiling_min_points = 2U
+    ) {
+
+        node.min_obstacle_height_ = 0.08;
+        node.robot_collision_height_ = 1.50;
+        node.ceiling_min_points_ = ceiling_min_points;
+        node.clearance_margin_ = 0.10;
+        node.clearance_visualization_max_height_ = 2.50;
+    }
+
+    static void updateCeilingCandidate(
+        const TerrainMappingNode & node,
+        TerrainCell & cell
+    ) {
+
+        node.updateCeilingCandidate(cell);
+    }
+
+    static std::int8_t clearanceMapValue(
+        const TerrainMappingNode & node,
+        const TerrainCell & cell
+    ) {
+
+        return node.computeClearanceMapValue(cell);
+    }
+
+    static std::int8_t coveredMapValue(
+        const TerrainMappingNode & node,
+        const TerrainCell & cell
+    ) {
+
+        return node.computeCoveredMapValue(cell);
+    }
+
+    static std::optional<std::int8_t> coveredMapValueAt(
+        TerrainMappingNode & node,
+        const double x,
+        const double y
+    ) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        std::size_t cell_index = 0U;
+        if (!node.worldToGridLocked(x, y, cell_index))
+            return std::nullopt;
+        return node.computeCoveredMapValue(node.terrain_grid_.at(cell_index));
+    }
+
+    static std::optional<std::int8_t> traversabilityMapValueAt(
+        TerrainMappingNode & node,
+        const double x,
+        const double y
+    ) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        std::size_t cell_index = 0U;
+        if (!node.worldToGridLocked(x, y, cell_index))
+            return std::nullopt;
+        return node.computeTraversabilityCost(node.terrain_grid_.at(cell_index));
+    }
+
     static bool gridInitialized(const TerrainMappingNode & node) {
 
         std::lock_guard<std::mutex> lock(node.terrain_mutex_);
@@ -344,6 +406,43 @@ std::vector<TerrainPoint> makePlaneGrid(const float slope_tangent) {
                 x,
                 y,
                 (x - 0.45F) * slope_tangent});
+        }
+    }
+    return points;
+}
+
+std::vector<TerrainPoint> makeTunnelEntranceCloud() {
+
+    std::vector<TerrainPoint> points;
+    for (int y_index = -15; y_index <= 15; ++y_index) {
+
+        for (int x_index = -15; x_index <= 35; ++x_index) {
+
+            const float x = 0.05F + 0.10F * static_cast<float>(x_index);
+            const float y = 0.05F + 0.10F * static_cast<float>(y_index);
+            points.push_back({x, y, 0.0F});
+
+            const bool inside_tunnel = x >= 1.05F && std::abs(y) <= 0.55F;
+            if (inside_tunnel) {
+
+                points.push_back({x, y, 2.00F});
+                points.push_back({x, y, 2.02F});
+            }
+
+            const bool entrance_wall = std::abs(x - 1.05F) < 0.01F &&
+                std::abs(y) >= 0.65F;
+            const bool side_wall = x >= 1.05F &&
+                std::abs(std::abs(y) - 0.65F) < 0.01F;
+            if (!entrance_wall && !side_wall)
+                continue;
+
+            for (int z_index = 1; z_index <= 7; ++z_index) {
+
+                points.push_back({
+                    x,
+                    y,
+                    0.20F * static_cast<float>(z_index)});
+            }
         }
     }
     return points;
@@ -1187,6 +1286,103 @@ TEST_F(TerrainMappingNodeTest, ComputesSimpleTraversabilityCosts) {
     cell.slope_deg = 0.0F;
     cell.obstacle_valid = true;
     EXPECT_EQ(TerrainMappingTestPeer::traversabilityCost(*node, cell), 100);
+}
+
+TEST_F(TerrainMappingNodeTest, ExtractsNearestStableCeilingCandidate) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+
+    TerrainCell cell;
+    cell.ground_valid = true;
+    cell.ground_z = 0.0F;
+    cell.ground_normal_x = 0.0F;
+    cell.ground_normal_y = 0.0F;
+    cell.ground_normal_z = 1.0F;
+    cell.z_layer_count = 3U;
+    cell.z_layers[0].center_z = 0.0F;
+    cell.z_layers[0].point_count = 10U;
+    cell.z_layers[1].center_z = 1.0F;
+    cell.z_layers[1].point_count = 1U;
+    cell.z_layers[2].center_z = 2.0F;
+    cell.z_layers[2].point_count = 3U;
+
+    TerrainMappingTestPeer::updateCeilingCandidate(*node, cell);
+
+    EXPECT_TRUE(cell.ceiling_valid);
+    EXPECT_FLOAT_EQ(cell.ceiling_z, 2.0F);
+    EXPECT_FLOAT_EQ(cell.clearance, 2.0F);
+    EXPECT_TRUE(cell.covered_traversable);
+}
+
+TEST_F(TerrainMappingNodeTest, ClassifiesSimpleCoveredMapStates) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+
+    TerrainCell cell;
+    EXPECT_EQ(TerrainMappingTestPeer::coveredMapValue(*node, cell), -1);
+    EXPECT_EQ(TerrainMappingTestPeer::clearanceMapValue(*node, cell), -1);
+
+    cell.ground_valid = true;
+    EXPECT_EQ(TerrainMappingTestPeer::coveredMapValue(*node, cell), 0);
+
+    cell.ceiling_valid = true;
+    cell.ceiling_z = 2.0F;
+    cell.clearance = 2.0F;
+    EXPECT_EQ(TerrainMappingTestPeer::coveredMapValue(*node, cell), 50);
+    EXPECT_EQ(TerrainMappingTestPeer::clearanceMapValue(*node, cell), 20);
+
+    cell.clearance = 1.60F;
+    EXPECT_EQ(TerrainMappingTestPeer::coveredMapValue(*node, cell), 100);
+
+    cell.clearance = 2.0F;
+    cell.obstacle_valid = true;
+    EXPECT_EQ(TerrainMappingTestPeer::coveredMapValue(*node, cell), 100);
+    EXPECT_EQ(TerrainMappingTestPeer::clearanceMapValue(*node, cell), 100);
+}
+
+TEST_F(TerrainMappingNodeTest, BuildsCoveredTunnelEntranceFromSyntheticCloud) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundSupport(*node);
+    TerrainMappingTestPeer::configureObstacleExtraction(*node);
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+    auto odom = makeOdom(0.0, 0.0);
+    odom.position_z = 0.30;
+    std::vector<TerrainPoint> filtered_points;
+
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makeTunnelEntranceCloud()),
+        odom,
+        filtered_points));
+
+    const auto open_ground =
+        TerrainMappingTestPeer::coveredMapValueAt(*node, 0.55, 0.05);
+    const auto tunnel_floor =
+        TerrainMappingTestPeer::coveredMapValueAt(*node, 2.05, 0.05);
+    const auto entrance_wall =
+        TerrainMappingTestPeer::coveredMapValueAt(*node, 1.05, 1.05);
+    const auto unknown =
+        TerrainMappingTestPeer::coveredMapValueAt(*node, 5.05, 5.05);
+    const auto tunnel_traversability =
+        TerrainMappingTestPeer::traversabilityMapValueAt(*node, 2.05, 0.05);
+    const auto wall_traversability =
+        TerrainMappingTestPeer::traversabilityMapValueAt(*node, 1.05, 1.05);
+
+    ASSERT_TRUE(open_ground.has_value());
+    ASSERT_TRUE(tunnel_floor.has_value());
+    ASSERT_TRUE(entrance_wall.has_value());
+    ASSERT_TRUE(unknown.has_value());
+    ASSERT_TRUE(tunnel_traversability.has_value());
+    ASSERT_TRUE(wall_traversability.has_value());
+    EXPECT_EQ(*open_ground, 0);
+    EXPECT_EQ(*tunnel_floor, 50);
+    EXPECT_EQ(*entrance_wall, 100);
+    EXPECT_EQ(*unknown, -1);
+    EXPECT_EQ(*tunnel_traversability, 0);
+    EXPECT_EQ(*wall_traversability, 100);
 }
 
 }  // namespace small_point_lio_map_tools

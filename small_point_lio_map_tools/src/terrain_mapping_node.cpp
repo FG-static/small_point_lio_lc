@@ -57,6 +57,12 @@ TerrainMappingNode::TerrainMappingNode()
         create_publisher<nav_msgs::msg::OccupancyGrid>(
             "/terrain/traversability_map",
             rclcpp::QoS(1).reliable().transient_local());
+    clearance_map_publisher_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
+        "/terrain/clearance_map",
+        rclcpp::QoS(1).reliable().transient_local());
+    covered_map_publisher_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
+        "/terrain/covered_map",
+        rclcpp::QoS(1).reliable().transient_local());
 
     RCLCPP_INFO(
         get_logger(),
@@ -111,6 +117,13 @@ TerrainMappingNode::TerrainMappingNode()
         "Traversability: preferred_slope=%.1f deg lethal_slope=%.1f deg",
         preferred_slope_deg_,
         lethal_slope_deg_);
+    RCLCPP_INFO(
+        get_logger(),
+        "Covered candidates: ceiling_min_points=%zu required_clearance=%.2f m "
+        "visualization_max=%.2f m",
+        ceiling_min_points_,
+        robot_collision_height_ + clearance_margin_,
+        clearance_visualization_max_height_);
 }
 
 void TerrainMappingNode::loadParams() {
@@ -229,6 +242,15 @@ void TerrainMappingNode::loadParams() {
     obstacle_hold_time_sec_ = declare_parameter<double>(
         "obstacle_hold_time_sec",
         obstacle_hold_time_sec_);
+    const auto ceiling_min_points = declare_parameter<std::int64_t>(
+        "ceiling_min_points",
+        static_cast<std::int64_t>(ceiling_min_points_));
+    clearance_margin_ = declare_parameter<double>(
+        "clearance_margin",
+        clearance_margin_);
+    clearance_visualization_max_height_ = declare_parameter<double>(
+        "clearance_visualization_max_height",
+        clearance_visualization_max_height_);
     slope_visualization_max_deg_ = declare_parameter<double>(
         "slope_visualization_max_deg",
         slope_visualization_max_deg_);
@@ -265,6 +287,12 @@ void TerrainMappingNode::loadParams() {
     publish_traversability_map_ = declare_parameter<bool>(
         "publish_traversability_map",
         publish_traversability_map_);
+    publish_clearance_map_ = declare_parameter<bool>(
+        "publish_clearance_map",
+        publish_clearance_map_);
+    publish_covered_map_ = declare_parameter<bool>(
+        "publish_covered_map",
+        publish_covered_map_);
 
     if (!std::isfinite(resolution_) || resolution_ <= 0.0) {
         RCLCPP_WARN(get_logger(), "resolution must be positive; using 0.10 m");
@@ -441,6 +469,28 @@ void TerrainMappingNode::loadParams() {
             get_logger(),
             "obstacle_hold_time_sec must not be negative; using 0.50 s");
         obstacle_hold_time_sec_ = 0.50;
+    }
+    if (ceiling_min_points <= 0) {
+        RCLCPP_WARN(
+            get_logger(),
+            "ceiling_min_points must be positive; using 2");
+    }
+    ceiling_min_points_ = ceiling_min_points > 0
+        ? static_cast<std::size_t>(ceiling_min_points)
+        : 2U;
+    if (!std::isfinite(clearance_margin_) || clearance_margin_ < 0.0) {
+        RCLCPP_WARN(
+            get_logger(),
+            "clearance_margin must not be negative; using 0.10 m");
+        clearance_margin_ = 0.10;
+    }
+    if (!std::isfinite(clearance_visualization_max_height_) ||
+        clearance_visualization_max_height_ <= 0.0) {
+        RCLCPP_WARN(
+            get_logger(),
+            "clearance_visualization_max_height must be positive; "
+            "using 2.50 m");
+        clearance_visualization_max_height_ = 2.50;
     }
     if (!std::isfinite(slope_visualization_max_deg_) ||
         slope_visualization_max_deg_ <= 0.0 ||
@@ -819,8 +869,10 @@ bool TerrainMappingNode::processSynchronizedCloud(
         // 使用最近一次地面模型累计当前批次的障碍命中。
         for (const auto &point : filtered_points)
             updateObstacleEvidenceLocked(point, matched_odom.stamp_ns);
-        if (update_due)
+        if (update_due) {
             expireObstacleEvidenceLocked(matched_odom.stamp_ns);
+            updateCeilingCandidatesLocked();
+        }
     } catch (const std::exception & error) {
 
         RCLCPP_WARN_THROTTLE(
@@ -1928,6 +1980,69 @@ void TerrainMappingNode::expireObstacleEvidenceLocked(
     }
 }
 
+// 从单格 Z 层中选取局部地面上方最近的稳定占用层。
+void TerrainMappingNode::updateCeilingCandidate(TerrainCell &cell) const {
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    cell.ceiling_valid = false;
+    cell.ceiling_z = nan;
+    cell.clearance = nan;
+    cell.covered_traversable = false;
+
+    if (!cell.ground_valid || !std::isfinite(cell.ground_z) ||
+        !std::isfinite(cell.ground_normal_z))
+        return;
+
+    // 计算地面法向量的范数
+    const double normal_norm = std::sqrt(
+        static_cast<double>(cell.ground_normal_x) * cell.ground_normal_x +
+        static_cast<double>(cell.ground_normal_y) * cell.ground_normal_y +
+        static_cast<double>(cell.ground_normal_z) * cell.ground_normal_z);
+    if (!std::isfinite(normal_norm) || normal_norm < 1e-6)
+        return;
+
+    float nearest_height = std::numeric_limits<float>::infinity();
+    float nearest_z = nan;
+    for (std::size_t index = 0U; index < cell.z_layer_count; ++index) {
+
+        const auto &layer = cell.z_layers[index];
+        if (layer.point_count < ceiling_min_points_ ||
+            !std::isfinite(layer.center_z))
+            continue;
+
+        // ground_z 与 Z 层都位于该格中心，XY 项在此近似中相消。
+        // 这里是P点到平面（Q是平面上一点）距离公式：distance = |n · (P - Q)| / ‖n‖
+        const float relative_height = static_cast<float>(
+            static_cast<double>(cell.ground_normal_z) *
+            (layer.center_z - cell.ground_z) / normal_norm);
+        if (!std::isfinite(relative_height) ||
+            relative_height <= min_obstacle_height_ ||
+            relative_height >= nearest_height)
+            continue;
+
+        nearest_height = relative_height;
+        nearest_z = layer.center_z;
+    }
+
+    if (!std::isfinite(nearest_height))
+        return;
+
+    // 找到最近的高度和 Z 层，标记为顶部覆盖层
+    cell.ceiling_valid = true;
+    cell.ceiling_z = nearest_z;
+    cell.clearance = nearest_height;
+    constexpr double kClearanceEpsilon = 1e-6;
+    cell.covered_traversable = !cell.obstacle_valid &&
+        static_cast<double>(nearest_height) >
+            robot_collision_height_ + clearance_margin_ + kClearanceEpsilon;
+}
+
+void TerrainMappingNode::updateCeilingCandidatesLocked() {
+
+    for (auto &cell : terrain_grid_)
+        updateCeilingCandidate(cell);
+}
+
 // 将单格的地面、坡度和障碍结果合成为 OccupancyGrid 代价。
 std::int8_t TerrainMappingNode::computeTraversabilityCost(
     const TerrainCell &cell
@@ -1952,6 +2067,46 @@ std::int8_t TerrainMappingNode::computeTraversabilityCost(
         1L,
         99L);
     return static_cast<std::int8_t>(cost);
+}
+
+// 净空越低显示代价越高；没有稳定顶部命中时保持 unknown。
+std::int8_t TerrainMappingNode::computeClearanceMapValue(
+    const TerrainCell &cell
+) const {
+
+    if (cell.obstacle_valid)
+        return 100;
+    if (!cell.ground_valid || !cell.ceiling_valid ||
+        !std::isfinite(cell.clearance))
+        return -1;
+
+    const double normalized_clearance = std::clamp(
+        static_cast<double>(cell.clearance) /
+            clearance_visualization_max_height_,
+        0.0,
+        1.0);
+    return static_cast<std::int8_t>(
+        std::lround((1.0 - normalized_clearance) * 100.0));
+}
+
+// 调试编码：-1 unknown、0 未见稳定顶部、50 覆盖可通行候选、100 不可通行。
+std::int8_t TerrainMappingNode::computeCoveredMapValue(
+    const TerrainCell &cell
+) const {
+
+    if (cell.obstacle_valid)
+        return 100;
+    if (!cell.ground_valid)
+        return -1;
+    if (!cell.ceiling_valid)
+        return 0;
+    if (!std::isfinite(cell.clearance))
+        return -1;
+    constexpr double kClearanceEpsilon = 1e-6;
+    if (static_cast<double>(cell.clearance) <=
+        robot_collision_height_ + clearance_margin_ + kClearanceEpsilon)
+        return 100;
+    return 50;
 }
 
 void TerrainMappingNode::publishInitialGroundPlane(
@@ -2323,6 +2478,72 @@ void TerrainMappingNode::publishDebugOutputs(
             }
         }
         traversability_map_publisher_->publish(traversability_map);
+    }
+
+    // 发布净空调试图；没有检测到稳定顶部层时保持 unknown。
+    if (publish_clearance_map_ && clearance_map_publisher_) {
+
+        nav_msgs::msg::OccupancyGrid clearance_map;
+        {
+            std::lock_guard<std::mutex> lock(terrain_mutex_);
+            if (!terrain_grid_initialized_)
+                return;
+
+            clearance_map.header = source_cloud.header;
+            clearance_map.header.frame_id = odom_frame_;
+            clearance_map.info.resolution = static_cast<float>(resolution_);
+            clearance_map.info.width = static_cast<std::uint32_t>(
+                terrain_grid_width_cells_);
+            clearance_map.info.height = static_cast<std::uint32_t>(
+                terrain_grid_height_cells_);
+            clearance_map.info.origin.position.x = terrain_origin_x_;
+            clearance_map.info.origin.position.y = terrain_origin_y_;
+            clearance_map.info.origin.orientation.w = 1.0;
+            clearance_map.data.assign(
+                terrain_grid_.size(),
+                static_cast<std::int8_t>(-1));
+            for (std::size_t index = 0U;
+                 index < terrain_grid_.size();
+                 ++index) {
+
+                clearance_map.data[index] =
+                    computeClearanceMapValue(terrain_grid_[index]);
+            }
+        }
+        clearance_map_publisher_->publish(clearance_map);
+    }
+
+    // 发布覆盖结构候选图，不将候选结果直接接入 Nav2。
+    if (publish_covered_map_ && covered_map_publisher_) {
+
+        nav_msgs::msg::OccupancyGrid covered_map;
+        {
+            std::lock_guard<std::mutex> lock(terrain_mutex_);
+            if (!terrain_grid_initialized_)
+                return;
+
+            covered_map.header = source_cloud.header;
+            covered_map.header.frame_id = odom_frame_;
+            covered_map.info.resolution = static_cast<float>(resolution_);
+            covered_map.info.width = static_cast<std::uint32_t>(
+                terrain_grid_width_cells_);
+            covered_map.info.height = static_cast<std::uint32_t>(
+                terrain_grid_height_cells_);
+            covered_map.info.origin.position.x = terrain_origin_x_;
+            covered_map.info.origin.position.y = terrain_origin_y_;
+            covered_map.info.origin.orientation.w = 1.0;
+            covered_map.data.assign(
+                terrain_grid_.size(),
+                static_cast<std::int8_t>(-1));
+            for (std::size_t index = 0U;
+                 index < terrain_grid_.size();
+                 ++index) {
+
+                covered_map.data[index] =
+                    computeCoveredMapValue(terrain_grid_[index]);
+            }
+        }
+        covered_map_publisher_->publish(covered_map);
     }
 }
 

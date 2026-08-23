@@ -239,6 +239,28 @@ valid ground is mapped to `0~99` between `preferred_slope_deg` and
 `lethal_slope_deg`. The node performs no obstacle inflation and this topic is
 not yet implemented as a Nav2 costmap plugin.
 
+### Covered-structure candidates and clearance maps
+
+The terrain node also publishes `/terrain/clearance_map` and
+`/terrain/covered_map`. In each cell with a reliable ground fit, it selects the
+nearest occupied Z layer above the local ground whose hit count reaches
+`ceiling_min_points`, then stores `ceiling_z` and the local-normal
+`clearance`. A cell becomes a covered-traversable candidate when its clearance
+exceeds `robot_collision_height + clearance_margin` and it has no confirmed
+obstacle.
+
+`/terrain/covered_map` uses debug values: `-1` for no reliable ground, `0` for
+no stable overhead hit, `50` for a covered-traversable candidate, and `100` for
+a confirmed obstacle or insufficient clearance. `/terrain/clearance_map`
+assigns values only where a stable overhead layer exists; lower clearance is
+closer to `100`. `clearance_visualization_max_height` only controls this
+display mapping.
+
+The current Z layers contain point hits but no ray-traced free-space evidence,
+so value `50` is only a covered/tunnel candidate. It does not prove that a
+complete tunnel is safely connected. Region clustering, entrances/exits,
+portals, topological paths, and Nav2 integration are intentionally deferred.
+
 The default launches automatically use the installed shared file, so the six
 scalar launch arguments are no longer required:
 

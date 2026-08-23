@@ -216,6 +216,23 @@ roll/pitch，不能确定 yaw。
 `preferred_slope_deg` 到 `lethal_slope_deg` 的区间映射为 `0~99`。本节点不进行
 障碍膨胀，也尚未把该话题实现成 Nav2 costmap 插件。
 
+### 覆盖结构候选与净空图
+
+地形节点还会发布 `/terrain/clearance_map` 和 `/terrain/covered_map`。每个已有可靠
+地面的格子会从现有 Z 层中选取地面上方最近、且命中数达到
+`ceiling_min_points` 的稳定占用层，记录 `ceiling_z` 和相对局部地面的
+`clearance`。当净空大于 `robot_collision_height + clearance_margin` 且格内没有
+确认障碍时，该格成为覆盖可通行候选。
+
+`/terrain/covered_map` 是调试编码：`-1` 表示无可靠地面，`0` 表示未检测到稳定顶部，
+`50` 表示覆盖可通行候选，`100` 表示确认障碍或净空不足。`/terrain/clearance_map`
+只对检测到稳定顶部的格子赋值，净空越低数值越接近 `100`；
+`clearance_visualization_max_height` 只控制显示映射。
+
+当前 Z 层只统计点云命中，没有雷达射线经过的 free-space 证据，因此 `50` 只能理解为
+covered/tunnel candidate，不能据此认定完整隧洞已经安全连通。本阶段尚未实现连续区域
+聚类、入口/出口、Portal、拓扑路径或 Nav2 接入。
+
 默认启动会自动使用安装后的共享文件，不再填写六个 launch 参数：
 
 ```bash

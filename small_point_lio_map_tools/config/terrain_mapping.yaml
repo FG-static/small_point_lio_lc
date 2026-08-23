@@ -59,6 +59,13 @@ terrain_mapping_node:
     # 高频小批点云的命中在该时间内累计并短时保持。
     obstacle_hold_time_sec: 0.50
 
+    # 覆盖结构候选。当前只从 Z 层命中估计顶部和净空，不包含射线自由空间证明。
+    ceiling_min_points: 2
+    # 可通行净空 = 整车碰撞高度 + 安全余量。
+    clearance_margin: 0.10
+    # 仅控制 clearance_map 的 0~100 灰度映射。
+    clearance_visualization_max_height: 2.50
+
     # 仅控制坡度调试图的灰度映射，不修改内部真实坡度。
     slope_visualization_max_deg: 25.0
 
@@ -77,3 +84,5 @@ terrain_mapping_node:
     publish_obstacle_cloud: false
     publish_obstacle_map: true
     publish_traversability_map: true
+    publish_clearance_map: true
+    publish_covered_map: true

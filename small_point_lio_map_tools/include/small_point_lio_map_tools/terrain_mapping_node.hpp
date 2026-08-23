@@ -72,6 +72,11 @@ struct TerrainCell {
     float obstacle_max_height{std::numeric_limits<float>::quiet_NaN()};
     float obstacle_max_z{std::numeric_limits<float>::quiet_NaN()};
     std::int64_t obstacle_update_stamp_ns{-1};
+    // 地面上方最近的稳定占用层；当前只表示覆盖结构候选。
+    bool ceiling_valid{false};
+    float ceiling_z{std::numeric_limits<float>::quiet_NaN()};
+    float clearance{std::numeric_limits<float>::quiet_NaN()};
+    bool covered_traversable{false};
 };
 
 struct TerrainPoint {
@@ -112,7 +117,7 @@ private:
 
     void loadParams();
 
-    // 输入回调和时间匹配接口。
+    // ==================== 输入订阅回调和时间同步 ====================
     void onCloud(const CloudMsg::ConstSharedPtr msg);
     void onOdom(const OdomMsg::ConstSharedPtr msg);
     void tryMatchPendingClouds();
@@ -123,7 +128,7 @@ private:
     void trimOdomBufferLocked();
     std::int64_t stampToNanoseconds(const rclcpp::Time &stamp) const;
 
-    // 局部滚动 XY 栅格和点云处理。
+    // ==================== 局部滚动 XY 栅格和点云插入 ====================
     bool processSynchronizedCloud(
         const CloudMsg &cloud,
         const OdomSample &matched_odom,
@@ -137,6 +142,8 @@ private:
         double y,
         std::size_t &cell_index) const;
     void insertTerrainPointLocked(const TerrainPoint &point);
+
+    // ==================== 地面初始化（启动拟合） ====================
     void updateZLayersLocked(TerrainCell &cell, float z);
     bool computeBaseZAxis(
         const OdomSample &odom,
@@ -146,10 +153,12 @@ private:
         InitialGroundPlane &plane,
         std::size_t &candidate_count) const;
     bool updateGroundInitializationLocked(const OdomSample &odom);
-    void resetGroundInitializationLocked();
     bool computeExpectedGroundPoint(
         const OdomSample &odom,
         TerrainPoint &expected_ground) const;
+
+    // ==================== 地面支撑传播与地面拟合 ====================
+    void resetGroundInitializationLocked();
     void updateGroundSupportLocked(
         const OdomSample &odom,
         std::size_t &seed_count,
@@ -157,6 +166,13 @@ private:
         TerrainPoint &expected_ground);
     std::size_t updateGroundFitsLocked();
     bool fitGroundPlaneAtCellLocked(std::size_t cell_index);
+    bool selectLayerNearHeight(
+        const TerrainCell &cell,
+        float reference_z,
+        float max_height_difference,
+        float &selected_z) const;
+
+    // ==================== 障碍物证据 ====================
     bool computeRelativeGroundHeightLocked(
         const TerrainPoint &point,
         float &relative_height) const;
@@ -164,18 +180,22 @@ private:
         const TerrainPoint &point,
         std::int64_t stamp_ns);
     void expireObstacleEvidenceLocked(std::int64_t stamp_ns);
+
+    // ==================== 顶部覆盖层与可通行性 ====================
+    void updateCeilingCandidate(TerrainCell &cell) const;
+    void updateCeilingCandidatesLocked();
     std::int8_t computeTraversabilityCost(const TerrainCell &cell) const;
-    bool selectLayerNearHeight(
-        const TerrainCell &cell,
-        float reference_z,
-        float max_height_difference,
-        float &selected_z) const;
+    std::int8_t computeClearanceMapValue(const TerrainCell &cell) const;
+    std::int8_t computeCoveredMapValue(const TerrainCell &cell) const;
+
+    // ==================== 调试输出发布 ====================
     void publishDebugOutputs(
         const CloudMsg &source_cloud,
         const std::vector<TerrainPoint> &filtered_points,
         bool publish_maps);
     void publishInitialGroundPlane(const CloudMsg &source_cloud);
 
+    // ==================== 订阅/发布句柄 ====================
     rclcpp::Subscription<CloudMsg>::SharedPtr cloud_sub_;
     rclcpp::Subscription<OdomMsg>::SharedPtr odom_sub_;
     rclcpp::Publisher<CloudMsg>::SharedPtr filtered_cloud_publisher_;
@@ -192,11 +212,17 @@ private:
         obstacle_map_publisher_;
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
         traversability_map_publisher_;
+    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
+        clearance_map_publisher_;
+    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
+        covered_map_publisher_;
 
+    // ==================== 时间同步缓存 ====================
     mutable std::mutex sync_mutex_;
     std::deque<OdomSample> odom_buffer_;
     std::deque<PendingCloud> pending_clouds_;
 
+    // ==================== 地形栅格状态 ====================
     mutable std::mutex terrain_mutex_;
     std::vector<TerrainCell> terrain_grid_;
     std::size_t terrain_grid_width_cells_{0U};
@@ -205,10 +231,12 @@ private:
     double terrain_origin_y_{0.0};
     bool terrain_grid_initialized_{false};
 
+    // ==================== 时间同步参数 ====================
     std::size_t max_odom_buffer_size_{200};
     std::size_t max_pending_cloud_size_{20};
     std::int64_t max_sync_delay_ns_{50000000LL};
 
+    // ==================== 栅格与点云过滤参数 ====================
     double resolution_{0.10};
     double map_width_{20.0};
     double map_height_{20.0};
@@ -216,11 +244,15 @@ private:
     double self_filter_radius_{0.30};
     double min_point_range_{0.30};
     double z_layer_merge_threshold_{0.10};
+
+    // ==================== 地面初始化参数 ====================
     double ground_height_hint_{0.30};
     double ground_height_search_half_range_{0.40};
     double ground_init_fit_radius_{2.50};
     double ground_init_duration_sec_{2.0};
     double base_to_ground_height_{0.0};
+
+    // ==================== 地面支撑传播参数 ====================
     double seed_radius_{0.80};
     double seed_height_tolerance_{0.15};
     std::size_t seed_min_cells_{3U};
@@ -233,14 +265,23 @@ private:
     double pca_radius_{0.30};
     std::size_t pca_min_cells_{8U};
     double max_plane_residual_{0.05};
+
+    // ==================== 障碍物检测参数 ====================
     double min_obstacle_height_{0.08};
     double robot_collision_height_{1.50};
     double obstacle_ground_search_radius_{0.30};
     std::size_t min_obstacle_points_{3U};
     double obstacle_hold_time_sec_{0.50};
+
+    // ==================== 顶部覆盖层与可通行性参数 ====================
+    std::size_t ceiling_min_points_{2U};
+    double clearance_margin_{0.10};
+    double clearance_visualization_max_height_{2.50};
     double slope_visualization_max_deg_{25.0};
     double preferred_slope_deg_{10.0};
     double lethal_slope_deg_{25.0};
+
+    // ==================== 内部状态 ====================
     std::int64_t ground_update_period_ns_{100000000LL};
     std::int64_t ground_support_hold_time_ns_{500000000LL};
     std::int64_t obstacle_hold_time_ns_{500000000LL};
@@ -249,6 +290,8 @@ private:
     bool ground_height_initialized_{false};
     bool initial_ground_plane_valid_{false};
     InitialGroundPlane initial_ground_plane_;
+
+    // ==================== 发布开关 ====================
     bool publish_filtered_cloud_{true};
     bool publish_observed_map_{true};
     bool publish_ground_candidate_map_{true};
@@ -258,7 +301,10 @@ private:
     bool publish_obstacle_cloud_{true};
     bool publish_obstacle_map_{true};
     bool publish_traversability_map_{true};
+    bool publish_clearance_map_{true};
+    bool publish_covered_map_{true};
 
+    // ==================== 主题与坐标系配置 ====================
     std::string cloud_topic_{"/cloud_registered"};
     std::string odom_topic_{"/Odometry"};
     std::string odom_frame_{"odom"};
