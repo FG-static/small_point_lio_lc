@@ -52,7 +52,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "body_lidar_config",
                 default_value=PathJoinSubstitution(
-                    [package_share, "config", "body_lidar.yaml"]
+                    [package_share, "config", "body_lidar_identity.yaml"]
                 ),
                 description="Shared body-LiDAR mounting parameter file",
             ),

@@ -1,0 +1,8 @@
+/**:
+  ros__parameters:
+    # 车体坐标系与雷达坐标系重合时使用的单位外参。
+    body_frame: "base_link"
+    lidar_frame: "livox_frame"
+    t_body_lidar: [0.0, 0.0, 0.0]
+    rpy_body_lidar: [0.0, 0.0, 0.0]
+

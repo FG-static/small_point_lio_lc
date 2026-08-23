@@ -9,6 +9,7 @@
 #include "lidar_adapter/custom_mid360_driver.h"
 #include "lidar_adapter/livox_custom_msg.h"
 #include "lidar_adapter/livox_pointcloud2.h"
+#include "lidar_adapter/ouster_pointcloud2.h"
 #include "lidar_adapter/unitree_lidar.h"
 #include <algorithm>
 #include <cmath>
@@ -369,6 +370,8 @@ namespace small_point_lio {
 #endif
         } else if (lidar_type == "livox_pointcloud2") {
             lidar_adapter = std::make_unique<LivoxPointCloud2Adapter>();
+        } else if (lidar_type == "ouster_pointcloud2") {
+            lidar_adapter = std::make_unique<OusterPointCloud2Adapter>();
         } else if (lidar_type == "custom_mid360_driver") {
             lidar_adapter = std::make_unique<CustomMid360DriverAdapter>();
         } else if (lidar_type == "unilidar") {

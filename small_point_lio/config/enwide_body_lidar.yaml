@@ -1,0 +1,8 @@
+/**:
+  ros__parameters:
+    # ENWIDE 的机体系取 Ouster 内置 IMU；该外参同时供前端输出使用。
+    body_frame: "base_link"
+    lidar_frame: "os_sensor"
+    t_body_lidar: [-0.00625, 0.011775, -0.007645]
+    rpy_body_lidar: [0.0, 0.0, 0.0]
+

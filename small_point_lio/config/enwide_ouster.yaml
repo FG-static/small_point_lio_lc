@@ -1,0 +1,53 @@
+small_point_lio:
+    ros__parameters:
+        lidar_topic: /ouster/points
+        imu_topic: /ouster/imu
+        lidar_type: ouster_pointcloud2
+        lidar_frame: os_sensor
+        save_pcd: false
+
+        # ENWIDE 使用 Ouster OS0-128，点字段 t 是相对帧起点的纳秒偏移。
+        point_filter_num: 1
+        min_distance: 0.5
+        max_distance: 100.0
+        space_downsample: true
+        space_downsample_leaf_size: 0.25
+
+        gravity: [0.0, 0.0, -9.810]
+        fix_gravity_direction: true
+        # 原始 IMU 已使用 m/s^2；第一版关闭量程裁剪，避免沿用 Livox 阈值。
+        check_satu: false
+        satu_acc: 30.0
+        satu_gyro: 35.0
+        acc_norm: 9.81
+
+        map_resolution: 0.5
+        init_map_size: 10
+
+        # ENWIDE 官方 T_IMU_LIDAR（LiDAR -> IMU）。
+        extrinsic_est_en: false
+        extrinsic_T: [-0.00625, 0.011775, -0.007645]
+        extrinsic_R: [1.0, 0.0, 0.0,
+                      0.0, 1.0, 0.0,
+                      0.0, 0.0, 1.0]
+
+        laser_point_cov: 0.01
+        imu_meas_acc_cov: 0.01
+        imu_meas_omg_cov: 0.01
+        velocity_cov: 20.0
+        acceleration_cov: 500.0
+        omg_cov: 1000.0
+        ba_cov: 0.0001
+        bg_cov: 0.0001
+        plane_threshold: 0.1
+        match_sqaured: 81.0
+
+        publish_odometry_without_downsample: false
+        local_map_feedback_enable: false
+        scan_to_map_correction_topic: "/pointlio_scan_to_map_correction"
+        local_tracking_map_topic: "/local_tracking_map"
+        local_map_tail_journal_max_points: 300000
+        local_map_tail_journal_duration_sec: 10.0
+        local_map_max_apply_lag_translation_m: 0.10
+        local_map_max_apply_lag_rotation_deg: 1.0
+

@@ -139,6 +139,26 @@ if(BUILD_TESTING)
             rclcpp
         )
     endif()
+
+    ament_add_gtest(ouster_pointcloud2_test
+        test/ouster_pointcloud2_test.cpp
+    )
+    if(TARGET ouster_pointcloud2_test)
+        target_include_directories(ouster_pointcloud2_test PRIVATE
+            include
+            3rdparty
+            src
+            ${CMAKE_CURRENT_BINARY_DIR}/include
+        )
+        target_link_libraries(ouster_pointcloud2_test
+            ${PROJECT_NAME}
+            Eigen3::Eigen
+        )
+        ament_target_dependencies(ouster_pointcloud2_test
+            rclcpp
+            sensor_msgs
+        )
+    endif()
 endif()
 
 #############
