@@ -244,10 +244,12 @@ not yet implemented as a Nav2 costmap plugin.
 The terrain node also publishes `/terrain/clearance_map` and
 `/terrain/covered_map`. In each cell with a reliable ground fit, it selects the
 nearest occupied Z layer above the local ground whose hit count reaches
-`ceiling_min_points`, then stores `ceiling_z` and the local-normal
-`clearance`. A cell becomes a covered-traversable candidate when its clearance
-exceeds `robot_collision_height + clearance_margin` and it has no confirmed
-obstacle.
+`ceiling_min_points`. The layer's `min_z` is used as the lower boundary of the
+top structure, so `ceiling_z` and the local-normal `clearance` do not overestimate
+the available space when a layer has thickness. `center_z` remains the layer's
+statistical center for layer merging and other terrain estimation. A cell becomes
+a covered-traversable candidate when its clearance exceeds
+`robot_collision_height + clearance_margin` and it has no confirmed obstacle.
 
 `/terrain/covered_map` uses debug values: `-1` for no reliable ground, `0` for
 no stable overhead hit, `50` for a covered-traversable candidate, and `100` for

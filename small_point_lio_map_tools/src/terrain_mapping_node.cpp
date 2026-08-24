@@ -2007,21 +2007,25 @@ void TerrainMappingNode::updateCeilingCandidate(TerrainCell &cell) const {
 
         const auto &layer = cell.z_layers[index];
         if (layer.point_count < ceiling_min_points_ ||
-            !std::isfinite(layer.center_z))
+            !std::isfinite(layer.center_z) ||
+            !std::isfinite(layer.min_z))
             continue;
 
         // ground_z 与 Z 层都位于该格中心，XY 项在此近似中相消。
-        // 这里是P点到平面（Q是平面上一点）距离公式：distance = |n · (P - Q)| / ‖n‖
+        // 顶部层可能有明显厚度，净空应从该层的最低点计算，避免使用
+        // center_z 高估地面到顶部的距离。center_z 仍仅用于层的统计和合并。
+        // 这里是 P 点到平面（Q 是平面上一点）距离公式：
+        // distance = |n · (P - Q)| / ‖n‖。
         const float relative_height = static_cast<float>(
             static_cast<double>(cell.ground_normal_z) *
-            (layer.center_z - cell.ground_z) / normal_norm);
+            (layer.min_z - cell.ground_z) / normal_norm);
         if (!std::isfinite(relative_height) ||
             relative_height <= min_obstacle_height_ ||
             relative_height >= nearest_height)
             continue;
 
         nearest_height = relative_height;
-        nearest_z = layer.center_z;
+        nearest_z = layer.min_z;
     }
 
     if (!std::isfinite(nearest_height))

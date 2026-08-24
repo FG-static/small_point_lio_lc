@@ -202,12 +202,14 @@ public:
 
     static void configureCoveredCandidates(
         TerrainMappingNode & node,
-        const std::size_t ceiling_min_points = 2U
+        const std::size_t ceiling_min_points = 2U,
+        const double z_layer_merge_threshold = 0.10
     ) {
 
         node.min_obstacle_height_ = 0.08;
         node.robot_collision_height_ = 1.50;
         node.ceiling_min_points_ = ceiling_min_points;
+        node.z_layer_merge_threshold_ = z_layer_merge_threshold;
         node.clearance_margin_ = 0.10;
         node.clearance_visualization_max_height_ = 2.50;
     }
@@ -411,7 +413,9 @@ std::vector<TerrainPoint> makePlaneGrid(const float slope_tangent) {
     return points;
 }
 
-std::vector<TerrainPoint> makeTunnelEntranceCloud() {
+std::vector<TerrainPoint> makeTunnelEntranceCloud(
+    const bool thick_ceiling = false
+) {
 
     std::vector<TerrainPoint> points;
     for (int y_index = -15; y_index <= 15; ++y_index) {
@@ -425,8 +429,17 @@ std::vector<TerrainPoint> makeTunnelEntranceCloud() {
             const bool inside_tunnel = x >= 1.05F && std::abs(y) <= 0.55F;
             if (inside_tunnel) {
 
-                points.push_back({x, y, 2.00F});
-                points.push_back({x, y, 2.02F});
+                if (thick_ceiling) {
+
+                    // 三个高度命中被同一层合并，形成有厚度的顶部候选。
+                    points.push_back({x, y, 1.70F});
+                    points.push_back({x, y, 1.90F});
+                    points.push_back({x, y, 2.10F});
+                } else {
+
+                    points.push_back({x, y, 2.00F});
+                    points.push_back({x, y, 2.02F});
+                }
             }
 
             const bool entrance_wall = std::abs(x - 1.05F) < 0.01F &&
@@ -1303,16 +1316,20 @@ TEST_F(TerrainMappingNodeTest, ExtractsNearestStableCeilingCandidate) {
     cell.z_layers[0].center_z = 0.0F;
     cell.z_layers[0].point_count = 10U;
     cell.z_layers[1].center_z = 1.0F;
+    cell.z_layers[1].min_z = 1.0F;
+    cell.z_layers[1].max_z = 1.0F;
     cell.z_layers[1].point_count = 1U;
     cell.z_layers[2].center_z = 2.0F;
+    cell.z_layers[2].min_z = 1.55F;
+    cell.z_layers[2].max_z = 2.45F;
     cell.z_layers[2].point_count = 3U;
 
     TerrainMappingTestPeer::updateCeilingCandidate(*node, cell);
 
     EXPECT_TRUE(cell.ceiling_valid);
-    EXPECT_FLOAT_EQ(cell.ceiling_z, 2.0F);
-    EXPECT_FLOAT_EQ(cell.clearance, 2.0F);
-    EXPECT_TRUE(cell.covered_traversable);
+    EXPECT_FLOAT_EQ(cell.ceiling_z, 1.55F);
+    EXPECT_FLOAT_EQ(cell.clearance, 1.55F);
+    EXPECT_FALSE(cell.covered_traversable);
 }
 
 TEST_F(TerrainMappingNodeTest, ClassifiesSimpleCoveredMapStates) {
@@ -1383,6 +1400,51 @@ TEST_F(TerrainMappingNodeTest, BuildsCoveredTunnelEntranceFromSyntheticCloud) {
     EXPECT_EQ(*unknown, -1);
     EXPECT_EQ(*tunnel_traversability, 0);
     EXPECT_EQ(*wall_traversability, 100);
+}
+
+TEST_F(TerrainMappingNodeTest, UsesLowestPointOfThickCeilingFromSyntheticCloud) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundSupport(*node);
+    TerrainMappingTestPeer::configureObstacleExtraction(*node);
+    TerrainMappingTestPeer::configureCoveredCandidates(*node, 2U, 0.50);
+    auto odom = makeOdom(0.0, 0.0);
+    odom.position_z = 0.30;
+    std::vector<TerrainPoint> filtered_points;
+
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makeTunnelEntranceCloud(true)),
+        odom,
+        filtered_points));
+
+    const auto tunnel_floor =
+        TerrainMappingTestPeer::cellAt(*node, 2.05, 0.05);
+    const auto tunnel_map =
+        TerrainMappingTestPeer::coveredMapValueAt(*node, 2.05, 0.05);
+    ASSERT_TRUE(tunnel_floor.has_value());
+    ASSERT_TRUE(tunnel_map.has_value());
+
+    const TerrainZLayer *thick_layer = nullptr;
+    for (std::size_t index = 0U;
+         index < tunnel_floor->z_layer_count;
+         ++index) {
+
+        if (std::abs(tunnel_floor->z_layers[index].min_z - 1.70F) < 1e-6F) {
+
+            thick_layer = &tunnel_floor->z_layers[index];
+            break;
+        }
+    }
+    ASSERT_NE(thick_layer, nullptr);
+    EXPECT_NEAR(thick_layer->center_z, 1.90F, 1e-6F);
+    EXPECT_NEAR(thick_layer->min_z, 1.70F, 1e-6F);
+
+    EXPECT_TRUE(tunnel_floor->ceiling_valid);
+    EXPECT_NEAR(tunnel_floor->ceiling_z, 1.70F, 1e-6F);
+    EXPECT_NEAR(tunnel_floor->clearance, 1.70F, 1e-6F);
+    EXPECT_TRUE(tunnel_floor->covered_traversable);
+    EXPECT_EQ(*tunnel_map, 50);
 }
 
 }  // namespace small_point_lio_map_tools

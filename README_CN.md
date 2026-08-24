@@ -220,9 +220,11 @@ roll/pitch，不能确定 yaw。
 
 地形节点还会发布 `/terrain/clearance_map` 和 `/terrain/covered_map`。每个已有可靠
 地面的格子会从现有 Z 层中选取地面上方最近、且命中数达到
-`ceiling_min_points` 的稳定占用层，记录 `ceiling_z` 和相对局部地面的
-`clearance`。当净空大于 `robot_collision_height + clearance_margin` 且格内没有
-确认障碍时，该格成为覆盖可通行候选。
+`ceiling_min_points` 的稳定占用层。顶部层的最低点 `min_z` 作为顶部结构的下边界，
+用于计算 `ceiling_z` 和相对局部地面的 `clearance`，这样顶部层有一定厚度时不会
+高估可用空间；`center_z` 仍保留为层的统计中心，用于层合并和其他地形估计。当净空
+大于 `robot_collision_height + clearance_margin` 且格内没有确认障碍时，该格成为覆盖
+可通行候选。
 
 `/terrain/covered_map` 是调试编码：`-1` 表示无可靠地面，`0` 表示未检测到稳定顶部，
 `50` 表示覆盖可通行候选，`100` 表示确认障碍或净空不足。`/terrain/clearance_map`
