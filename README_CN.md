@@ -278,6 +278,11 @@ PASSED`；近距复核后净空跌破 `h2 + clearance_margin` 时广播 `BLOCKED
 下位机直接通信；外部适配节点把这些事件翻译成执行机构指令，并把确认后的形态发回
 `/robot_form`。
 
+bag 回放可用 `fake_form_adapter_node`（launch 参数
+`enable_fake_form_adapter`，默认关闭）：收到 `WAITING_FORM_SWITCH` 延迟数秒后发
+`/robot_form=2`、收到 `PASSED` 后切回 `1`，无需硬件即可跑通全流程。真机上不要运行
+它，由真实适配节点替代。
+
 低洞还会毒化观测缝隙：紧邻「净空 <= h2 + margin」覆盖格、自身又没有顶部观测的格子
 按致命处理（`covered_lethal_dilation_cells`，默认 `1`，`0` 关闭），防止部分观测的
 低矮结构被当成自由空间。

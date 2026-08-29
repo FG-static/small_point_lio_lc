@@ -41,6 +41,14 @@ def generate_launch_description():
                 default_value="true",
                 description="Run the portal transit state machine node",
             ),
+            DeclareLaunchArgument(
+                "enable_fake_form_adapter",
+                default_value="false",
+                description=(
+                    "Run the debug fake form adapter (bag replay only; "
+                    "do not use on the real robot)"
+                ),
+            ),
             Node(
                 package="nav2_map_server",
                 executable="costmap_filter_info_server",
@@ -91,6 +99,14 @@ def generate_launch_description():
                 output="screen",
                 parameters=[clock_parameter],
                 condition=IfCondition(enable_portal_transit),
+            ),
+            Node(
+                package="small_point_lio_map_tools",
+                executable="fake_form_adapter_node",
+                name="fake_form_adapter_node",
+                output="screen",
+                parameters=[clock_parameter],
+                condition=IfCondition(enable_fake_form_adapter),
             ),
         ]
     )

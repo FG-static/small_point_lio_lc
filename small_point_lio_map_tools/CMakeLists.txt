@@ -44,6 +44,10 @@ add_executable(portal_transit_node
   src/portal_transit_node.cpp
 )
 
+add_executable(fake_form_adapter_node
+  src/fake_form_adapter_node.cpp
+)
+
 target_include_directories(portal_transit_node
   PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -53,6 +57,12 @@ target_include_directories(portal_transit_node
 ament_target_dependencies(portal_transit_node
   rclcpp
   nav_msgs
+  small_point_lio_interfaces
+  std_msgs
+)
+
+ament_target_dependencies(fake_form_adapter_node
+  rclcpp
   small_point_lio_interfaces
   std_msgs
 )
@@ -96,6 +106,7 @@ endif()
 install(TARGETS
   terrain_mapping_node
   portal_transit_node
+  fake_form_adapter_node
   DESTINATION lib/${PROJECT_NAME}
 )
 

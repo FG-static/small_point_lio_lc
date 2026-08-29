@@ -317,6 +317,12 @@ transit window; it never talks to the low-level controller. An external
 adapter node maps these events to actuator commands and reports the confirmed
 form back on `/robot_form`.
 
+For bag replay there is `fake_form_adapter_node` (launch arg
+`enable_fake_form_adapter`, default off): it publishes `/robot_form` = `2` a
+configurable delay after `WAITING_FORM_SWITCH` and back to `1` after
+`PASSED`, closing the loop without hardware. Do not run it on the real robot;
+replace it with the real adapter node there.
+
 Low tunnels also poison their observation gaps: cells adjacent to a
 `clearance <= h2 + margin` covered cell without their own top observation are
 treated as lethal (`covered_lethal_dilation_cells`, default `1`, `0` disables)
