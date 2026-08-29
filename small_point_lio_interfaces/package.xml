@@ -3,7 +3,7 @@
 <package format="3">
   <name>small_point_lio_interfaces</name>
   <version>0.1.0</version>
-  <description>Versioned scan-to-map correction and local tracking-map interfaces.</description>
+  <description>Versioned scan-to-map correction, local tracking-map, and terrain feature interfaces.</description>
   <maintainer email="meis38@126.com">FGoose</maintainer>
   <license>MIT</license>
 

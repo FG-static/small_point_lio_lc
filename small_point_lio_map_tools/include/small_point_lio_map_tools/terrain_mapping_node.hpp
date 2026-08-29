@@ -16,6 +16,9 @@
 #include "rclcpp/publisher.hpp"
 #include "rclcpp/subscription.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
+#include "small_point_lio_interfaces/msg/terrain_features.hpp"
+#include "std_msgs/msg/header.hpp"
+#include "visualization_msgs/msg/marker_array.hpp"
 
 namespace small_point_lio_map_tools {
 
@@ -115,6 +118,33 @@ private:
         std::int64_t stamp_ns{-1};
     };
 
+    struct TrackedFeature {
+        std::uint32_t id{0U};
+        double x{0.0};
+        double y{0.0};
+    };
+
+    struct ExtractedCoveredRegion {
+        std::uint32_t id{0U};
+        double x{0.0};
+        double y{0.0};
+        double z{0.0};
+        double area{0.0};
+        std::vector<std::uint32_t> portal_ids;
+        std::vector<std::size_t> cells;
+    };
+
+    struct ExtractedPortal {
+        std::uint32_t id{0U};
+        std::uint32_t region_id{0U};
+        double x{0.0};
+        double y{0.0};
+        double z{0.0};
+        double yaw{0.0};
+        double width{0.0};
+        float confidence{0.0F};
+    };
+
     void loadParams();
 
     // ==================== 输入订阅回调和时间同步 ====================
@@ -187,6 +217,36 @@ private:
     std::int8_t computeTraversabilityCost(const TerrainCell &cell) const;
     std::int8_t computeClearanceMapValue(const TerrainCell &cell) const;
     std::int8_t computeCoveredMapValue(const TerrainCell &cell) const;
+    std::int8_t computeNavCost(const TerrainCell &cell) const;
+
+    // ==================== 覆盖区域、洞口与 keepout ====================
+    bool indexToGridLocked(
+        std::size_t index,
+        std::size_t &grid_x,
+        std::size_t &grid_y) const;
+    bool offsetIndexLocked(
+        std::size_t index,
+        int dx,
+        int dy,
+        std::size_t &neighbor_index) const;
+    void cellCenterLocked(
+        std::size_t index,
+        double &x,
+        double &y) const;
+    bool isOpenGroundCell(const TerrainCell &cell) const;
+    std::uint32_t matchOrAllocateFeatureId(
+        double x,
+        double y,
+        const std::vector<TrackedFeature> &previous,
+        std::vector<char> &used);
+    void resetCoveredFeatureTrackingLocked();
+    void updateCoveredFeaturesLocked();
+    void fillCoveredKeepoutLocked(std::vector<std::int8_t> &data) const;
+    void initializeOccupancyGridLocked(
+        nav_msgs::msg::OccupancyGrid &grid,
+        const std_msgs::msg::Header &source_header) const;
+    void publishTerrainFeatures(const CloudMsg &source_cloud);
+    void publishFeatureMarkers(const CloudMsg &source_cloud);
 
     // ==================== 调试输出发布 ====================
     void publishDebugOutputs(
@@ -216,6 +276,14 @@ private:
         clearance_map_publisher_;
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
         covered_map_publisher_;
+    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
+        nav_cost_map_publisher_;
+    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
+        covered_keepout_publisher_;
+    rclcpp::Publisher<small_point_lio_interfaces::msg::TerrainFeatures>::
+        SharedPtr features_publisher_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
+        feature_marker_publisher_;
 
     // ==================== 时间同步缓存 ====================
     mutable std::mutex sync_mutex_;
@@ -280,6 +348,11 @@ private:
     double slope_visualization_max_deg_{25.0};
     double preferred_slope_deg_{10.0};
     double lethal_slope_deg_{25.0};
+    double robot_footprint_width_{0.50};
+    double min_covered_region_area_{0.0};
+    double feature_track_distance_{1.50};
+    std::size_t covered_keepout_inflation_cells_{1U};
+    bool covered_keepout_enable_{true};
 
     // ==================== 内部状态 ====================
     std::int64_t ground_update_period_ns_{100000000LL};
@@ -290,6 +363,11 @@ private:
     bool ground_height_initialized_{false};
     bool initial_ground_plane_valid_{false};
     InitialGroundPlane initial_ground_plane_;
+    std::vector<ExtractedCoveredRegion> extracted_regions_;
+    std::vector<ExtractedPortal> extracted_portals_;
+    std::vector<TrackedFeature> tracked_regions_;
+    std::vector<TrackedFeature> tracked_portals_;
+    std::uint32_t next_feature_id_{1U};
 
     // ==================== 发布开关 ====================
     bool publish_filtered_cloud_{true};
@@ -303,6 +381,10 @@ private:
     bool publish_traversability_map_{true};
     bool publish_clearance_map_{true};
     bool publish_covered_map_{true};
+    bool publish_nav_cost_map_{true};
+    bool publish_covered_keepout_{true};
+    bool publish_terrain_features_{true};
+    bool publish_feature_markers_{true};
 
     // ==================== 主题与坐标系配置 ====================
     std::string cloud_topic_{"/cloud_registered"};

@@ -7,13 +7,14 @@ Small Point-LIO LC 是一个完整的激光-惯性 SLAM 系统，基于
 的高性能实现，速度提升 2-3 倍），扩展了回环检测、位姿图优化、全局地图重建，
 以及闭环局部跟踪地图反馈机制，可在线修正前端漂移。
 
-系统以 ROS 2 工作空间形式组织，包含三个 package：
+系统以 ROS 2 工作空间形式组织，包含四个 package：
 
 | Package | 角色 |
 |---|---|
 | `small_point_lio` | 前端：激光-惯性里程计（ESKF + iVox） |
 | `small_point_lio_pgo` | 后端：回环检测、PGO、全局地图、局部地图反馈 |
-| `small_point_lio_interfaces` | 前后端之间的版本化自定义消息 |
+| `small_point_lio_map_tools` | 局部滚动地形图、规划代价、覆盖 keepout、洞口特征 |
+| `small_point_lio_interfaces` | 前后端与地形节点之间的版本化自定义消息 |
 
 ## 系统架构
 
@@ -103,7 +104,7 @@ x/y/yaw，让里程计保持 z/roll/pitch）。节点发布 `map -> odom` TF 和
 ```bash
 source /opt/ros/jazzy/setup.sh
 cd <workspace-root>   # 包含本 README 的目录
-colcon build --packages-select small_point_lio_interfaces small_point_lio small_point_lio_pgo
+colcon build --packages-select small_point_lio_interfaces small_point_lio small_point_lio_pgo small_point_lio_map_tools
 source install/setup.bash
 ```
 
@@ -214,7 +215,40 @@ roll/pitch，不能确定 yaw。
 组合已经得到的局部地面、坡度和障碍物：没有可靠地面的格子保持 `-1`，确认障碍或
 坡度达到 `lethal_slope_deg` 的格子为 `100`，其余有效地面依据
 `preferred_slope_deg` 到 `lethal_slope_deg` 的区间映射为 `0~99`。本节点不进行
-障碍膨胀，也尚未把该话题实现成 Nav2 costmap 插件。
+障碍膨胀。该话题是调试图，不是 Nav2 输入。
+
+### 规划代价、覆盖 keepout 与洞口
+
+路径规划和任务决策分成两条通道。
+
+`/terrain/nav_cost_map` 给 Nav2 `StaticLayer` 用：在可通行编码上把净空不足标成
+`100`。覆盖可通行的内部格子只保留坡度代价（平坦地面为 `0`）。不要把
+`/terrain/covered_map` 或 `/terrain/clearance_map` 接到 costmap：`50` 是调试枚举，
+不是规划代价。
+
+`/terrain/covered_keepout` 把覆盖可通行格子（外加可选的一圈膨胀）标成 `100`，供
+Nav2 `KeepoutFilter` 在巡逻时禁止进洞。任务需要进入覆盖区域时，把
+`covered_keepout_enable` 设为 `false`。`/terrain/features`
+（`small_point_lio_interfaces/TerrainFeatures`）给出当前栅格坐标系（现在是
+`odom`）下的覆盖区域和洞口位姿。洞口 `+x` 从开放地面指向覆盖内部。滚动窗里的 id
+是短生命周期最近邻跟踪。
+
+这些栅格留在 `odom`。不要把它们按瓦片贴进 `map`；后续的 map 系 rasterizer 应
+重发布带稳定 id 的位姿。
+
+最小局部 costmap 配置在
+`small_point_lio_map_tools/config/nav2_local_costmap.yaml`。前端发布
+`odom -> base_link` 后可运行：
+
+```bash
+ros2 launch small_point_lio_pgo small_point_lio_pgo.launch.py \
+  enable_terrain_mapping:=true
+ros2 launch small_point_lio_map_tools terrain_nav2_local.launch.py
+```
+
+`trinary_costmap` 必须为 `false`，否则 StaticLayer 会丢掉 `1~99` 的坡度软代价。
+用地形节点的 `covered_keepout_enable`，或关掉 costmap 上的
+`covered_keepout_filter`，即可切换是否禁入覆盖区。
 
 ### 覆盖结构候选与净空图
 
@@ -232,8 +266,8 @@ roll/pitch，不能确定 yaw。
 `clearance_visualization_max_height` 只控制显示映射。
 
 当前 Z 层只统计点云命中，没有雷达射线经过的 free-space 证据，因此 `50` 只能理解为
-covered/tunnel candidate，不能据此认定完整隧洞已经安全连通。本阶段尚未实现连续区域
-聚类、入口/出口、Portal、拓扑路径或 Nav2 接入。
+covered/tunnel candidate，不能据此认定完整隧洞已经安全连通。`/terrain/features`
+中的洞口属于同一类候选。`nav2_route` 拓扑路径仍未实现。
 
 默认启动会自动使用安装后的共享文件，不再填写六个 launch 参数：
 
@@ -404,6 +438,12 @@ PCD 文件写入 `PGO/config/map.yaml` 中配置的路径（`map_save_path`）�
 后端反馈节点发布。包含供前端重建 iVox 的版本化点云，以及来源 correction 序号、
 PGO 图版本、锚点关键帧 ID 和触发原因。
 
+### `TerrainFeatures`
+
+地形节点在 `/terrain/features` 发布。包含覆盖区域质心和洞口位姿，坐标系为
+`header.frame_id`（局部滚动图当前是 `odom`）。洞口 `+x` 指向覆盖内部。这是决策层
+消息，不是代价图。
+
 ## 项目结构
 
 ```
@@ -431,10 +471,17 @@ small_point_lio_lc/
 │   ├── include/small_point_lio_pgo/ # 头文件
 │   ├── src/                         # 节点实现
 │   └── third_party/lidar_iris/      # LidarIris 描述子
-└── small_point_lio_interfaces/      # 消息定义
-    └── msg/
-        ├── ScanToMapCorrection.msg
-        └── LocalTrackingMap.msg
+├── small_point_lio_interfaces/      # 消息定义
+│   └── msg/
+│       ├── ScanToMapCorrection.msg
+│       ├── LocalTrackingMap.msg
+│       ├── TerrainCoveredRegion.msg
+│       ├── TerrainPortal.msg
+│       └── TerrainFeatures.msg
+└── small_point_lio_map_tools/       # 局部地形图
+    ├── config/                      # 地形 YAML 与 Nav2 局部 costmap 片段
+    ├── launch/                      # 可选局部 costmap launch
+    └── src/                         # 滚动栅格、规划代价、洞口
 ```
 
 ## 第三方依赖

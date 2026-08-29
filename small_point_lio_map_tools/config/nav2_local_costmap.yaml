@@ -1,0 +1,54 @@
+# Local Nav2 costmap fragment for the rolling terrain raster.
+#
+# Subscribe to /terrain/nav_cost_map (geometry: slope, obstacles, low clearance)
+# and /terrain/covered_keepout (mission keepout for covered interiors).
+# Do not feed /terrain/covered_map or /terrain/clearance_map into StaticLayer:
+# those topics are debug encodings, not Nav2 costs.
+#
+# Include this file in a Nav2 bringup, or launch
+# small_point_lio_map_tools/launch/terrain_nav2_local.launch.py alongside
+# the SLAM stack. Global mosaicing of these odom OccupancyGrids is out of
+# scope; a later map-frame rasterizer should republish poses in map.
+
+costmap_filter_info_server:
+  ros__parameters:
+    type: 0
+    filter_info_topic: "/terrain/covered_keepout_filter_info"
+    mask_topic: "/terrain/covered_keepout"
+    base: 0.0
+    multiplier: 1.0
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      update_frequency: 5.0
+      publish_frequency: 2.0
+      global_frame: odom
+      robot_base_frame: base_link
+      rolling_window: true
+      width: 6.0
+      height: 6.0
+      resolution: 0.10
+      robot_radius: 0.25
+      track_unknown_space: true
+      always_send_full_costmap: true
+      plugins: ["terrain_layer", "inflation_layer"]
+      filters: ["covered_keepout_filter"]
+      terrain_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        enabled: true
+        map_topic: /terrain/nav_cost_map
+        subscribe_to_updates: false
+        map_subscribe_transient_local: true
+        track_unknown_space: true
+        use_maximum: true
+        trinary_costmap: false
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.40
+      covered_keepout_filter:
+        plugin: "nav2_costmap_2d::KeepoutFilter"
+        enabled: true
+        filter_info_topic: "/terrain/covered_keepout_filter_info"
+        transform_tolerance: 0.1

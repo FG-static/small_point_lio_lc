@@ -10,9 +10,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(ament_cmake REQUIRED)
 find_package(Eigen3 REQUIRED)
+find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(small_point_lio_interfaces REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 
 add_executable(terrain_mapping_node
   src/terrain_mapping_main.cpp
@@ -27,8 +31,12 @@ target_include_directories(terrain_mapping_node
 
 ament_target_dependencies(terrain_mapping_node
   rclcpp
+  geometry_msgs
   nav_msgs
   sensor_msgs
+  small_point_lio_interfaces
+  std_msgs
+  visualization_msgs
 )
 target_link_libraries(terrain_mapping_node Eigen3::Eigen)
 
@@ -46,8 +54,12 @@ if(BUILD_TESTING)
     )
     ament_target_dependencies(terrain_mapping_node_test
       rclcpp
+      geometry_msgs
       nav_msgs
       sensor_msgs
+      small_point_lio_interfaces
+      std_msgs
+      visualization_msgs
     )
     target_link_libraries(terrain_mapping_node_test Eigen3::Eigen)
   endif()
@@ -64,6 +76,10 @@ install(DIRECTORY include/
 
 install(DIRECTORY config/
   DESTINATION share/${PROJECT_NAME}/config
+)
+
+install(DIRECTORY launch/
+  DESTINATION share/${PROJECT_NAME}/launch
 )
 
 ament_package()

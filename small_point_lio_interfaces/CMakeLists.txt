@@ -10,6 +10,9 @@ find_package(std_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ScanToMapCorrection.msg"
   "msg/LocalTrackingMap.msg"
+  "msg/TerrainCoveredRegion.msg"
+  "msg/TerrainPortal.msg"
+  "msg/TerrainFeatures.msg"
   DEPENDENCIES
     geometry_msgs
     sensor_msgs

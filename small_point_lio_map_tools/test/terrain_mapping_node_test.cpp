@@ -264,6 +264,101 @@ public:
         return node.computeTraversabilityCost(node.terrain_grid_.at(cell_index));
     }
 
+    static std::int8_t navCost(
+        const TerrainMappingNode & node,
+        const TerrainCell & cell
+    ) {
+
+        return node.computeNavCost(cell);
+    }
+
+    static std::optional<std::int8_t> navCostAt(
+        TerrainMappingNode & node,
+        const double x,
+        const double y
+    ) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        std::size_t cell_index = 0U;
+        if (!node.worldToGridLocked(x, y, cell_index))
+            return std::nullopt;
+        return node.computeNavCost(node.terrain_grid_.at(cell_index));
+    }
+
+    static std::optional<std::int8_t> keepoutValueAt(
+        TerrainMappingNode & node,
+        const double x,
+        const double y
+    ) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        std::size_t cell_index = 0U;
+        if (!node.worldToGridLocked(x, y, cell_index))
+            return std::nullopt;
+        std::vector<std::int8_t> data;
+        node.fillCoveredKeepoutLocked(data);
+        if (cell_index >= data.size())
+            return std::nullopt;
+        return data[cell_index];
+    }
+
+    static void extractCoveredFeatures(TerrainMappingNode & node) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        node.updateCoveredFeaturesLocked();
+    }
+
+    static std::size_t extractedRegionCount(const TerrainMappingNode & node) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        return node.extracted_regions_.size();
+    }
+
+    static std::size_t extractedPortalCount(const TerrainMappingNode & node) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        return node.extracted_portals_.size();
+    }
+
+    static std::optional<TerrainMappingNode::ExtractedPortal> portalNear(
+        const TerrainMappingNode & node,
+        const double x,
+        const double y,
+        const double radius
+    ) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        const double radius_sq = radius * radius;
+        const TerrainMappingNode::ExtractedPortal *best = nullptr;
+        double best_distance_sq = radius_sq;
+        for (const auto &portal : node.extracted_portals_) {
+
+            const double dx = portal.x - x;
+            const double dy = portal.y - y;
+            const double distance_sq = dx * dx + dy * dy;
+            if (distance_sq > best_distance_sq)
+                continue;
+            best_distance_sq = distance_sq;
+            best = &portal;
+        }
+        if (!best)
+            return std::nullopt;
+        return *best;
+    }
+
+    static void configureNavFeatures(
+        TerrainMappingNode & node,
+        const double footprint_width = 0.50,
+        const std::size_t keepout_inflation_cells = 1U
+    ) {
+
+        node.robot_footprint_width_ = footprint_width;
+        node.min_covered_region_area_ = 0.0;
+        node.feature_track_distance_ = 1.50;
+        node.covered_keepout_inflation_cells_ = keepout_inflation_cells;
+        node.covered_keepout_enable_ = true;
+    }
+
     static bool gridInitialized(const TerrainMappingNode & node) {
 
         std::lock_guard<std::mutex> lock(node.terrain_mutex_);
@@ -1445,6 +1540,91 @@ TEST_F(TerrainMappingNodeTest, UsesLowestPointOfThickCeilingFromSyntheticCloud) 
     EXPECT_NEAR(tunnel_floor->clearance, 1.70F, 1e-6F);
     EXPECT_TRUE(tunnel_floor->covered_traversable);
     EXPECT_EQ(*tunnel_map, 50);
+}
+
+TEST_F(TerrainMappingNodeTest, NavCostKeepsCoveredInteriorFreeAndBlocksLowClearance) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureTraversability(*node, 10.0, 25.0);
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+
+    TerrainCell cell;
+    EXPECT_EQ(TerrainMappingTestPeer::navCost(*node, cell), -1);
+
+    cell.ground_valid = true;
+    cell.slope_deg = 0.0F;
+    EXPECT_EQ(TerrainMappingTestPeer::navCost(*node, cell), 0);
+
+    cell.slope_deg = 17.5F;
+    EXPECT_EQ(TerrainMappingTestPeer::navCost(*node, cell), 25);
+
+    cell.slope_deg = 0.0F;
+    cell.ceiling_valid = true;
+    cell.covered_traversable = true;
+    cell.clearance = 2.0F;
+    EXPECT_EQ(TerrainMappingTestPeer::navCost(*node, cell), 0);
+
+    cell.covered_traversable = false;
+    cell.clearance = 1.40F;
+    EXPECT_EQ(TerrainMappingTestPeer::navCost(*node, cell), 100);
+    EXPECT_EQ(TerrainMappingTestPeer::traversabilityCost(*node, cell), 0);
+}
+
+TEST_F(TerrainMappingNodeTest, ExtractsTunnelPortalAndKeepoutFromSyntheticCloud) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundSupport(*node);
+    TerrainMappingTestPeer::configureObstacleExtraction(*node);
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+    TerrainMappingTestPeer::configureNavFeatures(*node, 0.50, 1U);
+    auto odom = makeOdom(0.0, 0.0);
+    odom.position_z = 0.30;
+    std::vector<TerrainPoint> filtered_points;
+
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makeTunnelEntranceCloud()),
+        odom,
+        filtered_points));
+    TerrainMappingTestPeer::extractCoveredFeatures(*node);
+
+    const auto tunnel_nav =
+        TerrainMappingTestPeer::navCostAt(*node, 2.05, 0.05);
+    const auto wall_nav =
+        TerrainMappingTestPeer::navCostAt(*node, 1.05, 1.05);
+    const auto open_keepout =
+        TerrainMappingTestPeer::keepoutValueAt(*node, 0.55, 0.05);
+    const auto tunnel_keepout =
+        TerrainMappingTestPeer::keepoutValueAt(*node, 2.05, 0.05);
+    ASSERT_TRUE(tunnel_nav.has_value());
+    ASSERT_TRUE(wall_nav.has_value());
+    ASSERT_TRUE(open_keepout.has_value());
+    ASSERT_TRUE(tunnel_keepout.has_value());
+    EXPECT_EQ(*tunnel_nav, 0);
+    EXPECT_EQ(*wall_nav, 100);
+    EXPECT_EQ(*open_keepout, 0);
+    EXPECT_EQ(*tunnel_keepout, 100);
+
+    EXPECT_EQ(TerrainMappingTestPeer::extractedRegionCount(*node), 1U);
+    EXPECT_GE(TerrainMappingTestPeer::extractedPortalCount(*node), 1U);
+    const auto portal = TerrainMappingTestPeer::portalNear(
+        *node,
+        1.05,
+        0.05,
+        0.60);
+    ASSERT_TRUE(portal.has_value());
+    EXPECT_GT(portal->width, 0.49);
+    EXPECT_NEAR(portal->yaw, 0.0, 0.60);
+
+    const auto first_id = portal->id;
+    TerrainMappingTestPeer::extractCoveredFeatures(*node);
+    const auto tracked = TerrainMappingTestPeer::portalNear(
+        *node,
+        1.05,
+        0.05,
+        0.60);
+    ASSERT_TRUE(tracked.has_value());
+    EXPECT_EQ(tracked->id, first_id);
 }
 
 }  // namespace small_point_lio_map_tools

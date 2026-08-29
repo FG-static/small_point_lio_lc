@@ -7,12 +7,15 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <queue>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
 
+#include "geometry_msgs/msg/quaternion.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
 
 namespace small_point_lio_map_tools {
@@ -63,6 +66,20 @@ TerrainMappingNode::TerrainMappingNode()
     covered_map_publisher_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
         "/terrain/covered_map",
         rclcpp::QoS(1).reliable().transient_local());
+    nav_cost_map_publisher_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
+        "/terrain/nav_cost_map",
+        rclcpp::QoS(1).reliable().transient_local());
+    covered_keepout_publisher_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
+        "/terrain/covered_keepout",
+        rclcpp::QoS(1).reliable().transient_local());
+    features_publisher_ =
+        create_publisher<small_point_lio_interfaces::msg::TerrainFeatures>(
+            "/terrain/features",
+            10);
+    feature_marker_publisher_ =
+        create_publisher<visualization_msgs::msg::MarkerArray>(
+            "/terrain/feature_markers",
+            10);
 
     RCLCPP_INFO(
         get_logger(),
@@ -124,6 +141,17 @@ TerrainMappingNode::TerrainMappingNode()
         ceiling_min_points_,
         robot_collision_height_ + clearance_margin_,
         clearance_visualization_max_height_);
+    RCLCPP_INFO(
+        get_logger(),
+        "Nav cost / features: footprint_width=%.2f min_region_area=%.2f "
+        "track=%.2f keepout_inflate=%zu keepout_enable=%s",
+        robot_footprint_width_,
+        min_covered_region_area_ > 0.0
+            ? min_covered_region_area_
+            : robot_footprint_width_ * robot_footprint_width_,
+        feature_track_distance_,
+        covered_keepout_inflation_cells_,
+        covered_keepout_enable_ ? "true" : "false");
 }
 
 void TerrainMappingNode::loadParams() {
@@ -260,6 +288,21 @@ void TerrainMappingNode::loadParams() {
     lethal_slope_deg_ = declare_parameter<double>(
         "lethal_slope_deg",
         lethal_slope_deg_);
+    robot_footprint_width_ = declare_parameter<double>(
+        "robot_footprint_width",
+        robot_footprint_width_);
+    min_covered_region_area_ = declare_parameter<double>(
+        "min_covered_region_area",
+        min_covered_region_area_);
+    feature_track_distance_ = declare_parameter<double>(
+        "feature_track_distance",
+        feature_track_distance_);
+    const auto keepout_inflation_cells = declare_parameter<std::int64_t>(
+        "covered_keepout_inflation_cells",
+        static_cast<std::int64_t>(covered_keepout_inflation_cells_));
+    covered_keepout_enable_ = declare_parameter<bool>(
+        "covered_keepout_enable",
+        covered_keepout_enable_);
     publish_filtered_cloud_ = declare_parameter<bool>(
         "publish_filtered_cloud",
         publish_filtered_cloud_);
@@ -293,6 +336,18 @@ void TerrainMappingNode::loadParams() {
     publish_covered_map_ = declare_parameter<bool>(
         "publish_covered_map",
         publish_covered_map_);
+    publish_nav_cost_map_ = declare_parameter<bool>(
+        "publish_nav_cost_map",
+        publish_nav_cost_map_);
+    publish_covered_keepout_ = declare_parameter<bool>(
+        "publish_covered_keepout",
+        publish_covered_keepout_);
+    publish_terrain_features_ = declare_parameter<bool>(
+        "publish_terrain_features",
+        publish_terrain_features_);
+    publish_feature_markers_ = declare_parameter<bool>(
+        "publish_feature_markers",
+        publish_feature_markers_);
 
     if (!std::isfinite(resolution_) || resolution_ <= 0.0) {
         RCLCPP_WARN(get_logger(), "resolution must be positive; using 0.10 m");
@@ -518,6 +573,31 @@ void TerrainMappingNode::loadParams() {
             "most 90 deg; using %.1f deg",
             lethal_slope_deg_);
     }
+    if (!std::isfinite(robot_footprint_width_) ||
+        robot_footprint_width_ <= 0.0) {
+        RCLCPP_WARN(
+            get_logger(),
+            "robot_footprint_width must be positive; using 0.50 m");
+        robot_footprint_width_ = 0.50;
+    }
+    if (!std::isfinite(min_covered_region_area_) ||
+        min_covered_region_area_ < 0.0) {
+        RCLCPP_WARN(
+            get_logger(),
+            "min_covered_region_area must not be negative; using 0 "
+            "(derive from footprint)");
+        min_covered_region_area_ = 0.0;
+    }
+    if (!std::isfinite(feature_track_distance_) ||
+        feature_track_distance_ <= 0.0) {
+        RCLCPP_WARN(
+            get_logger(),
+            "feature_track_distance must be positive; using 1.50 m");
+        feature_track_distance_ = 1.50;
+    }
+    covered_keepout_inflation_cells_ = keepout_inflation_cells >= 0
+        ? static_cast<std::size_t>(keepout_inflation_cells)
+        : 0U;
     ground_update_period_ns_ = std::max<std::int64_t>(
         1LL,
         static_cast<std::int64_t>(std::llround(
@@ -922,6 +1002,7 @@ void TerrainMappingNode::resetTerrainGrid() {
     terrain_grid_initialized_ = false;
     last_ground_update_stamp_ns_ = -1;
     resetGroundInitializationLocked();
+    resetCoveredFeatureTrackingLocked();
 }
 
 void TerrainMappingNode::recenterTerrainGridLocked(
@@ -2113,6 +2194,667 @@ std::int8_t TerrainMappingNode::computeCoveredMapValue(
     return 50;
 }
 
+std::int8_t TerrainMappingNode::computeNavCost(
+    const TerrainCell &cell
+) const {
+
+    const std::int8_t cost = computeTraversabilityCost(cell);
+    if (cost < 0 || cost == 100)
+        return cost;
+    if (cell.ceiling_valid && !cell.covered_traversable)
+        return 100;
+    return cost;
+}
+
+bool TerrainMappingNode::indexToGridLocked(
+    const std::size_t index,
+    std::size_t &grid_x,
+    std::size_t &grid_y
+) const {
+
+    if (terrain_grid_width_cells_ == 0U || index >= terrain_grid_.size())
+        return false;
+    grid_x = index % terrain_grid_width_cells_;
+    grid_y = index / terrain_grid_width_cells_;
+    return true;
+}
+
+bool TerrainMappingNode::offsetIndexLocked(
+    const std::size_t index,
+    const int dx,
+    const int dy,
+    std::size_t &neighbor_index
+) const {
+
+    std::size_t grid_x = 0U;
+    std::size_t grid_y = 0U;
+    if (!indexToGridLocked(index, grid_x, grid_y))
+        return false;
+    const auto next_x = static_cast<std::int64_t>(grid_x) + dx;
+    const auto next_y = static_cast<std::int64_t>(grid_y) + dy;
+    if (next_x < 0 || next_y < 0 ||
+        next_x >= static_cast<std::int64_t>(terrain_grid_width_cells_) ||
+        next_y >= static_cast<std::int64_t>(terrain_grid_height_cells_))
+        return false;
+    neighbor_index =
+        static_cast<std::size_t>(next_y) * terrain_grid_width_cells_ +
+        static_cast<std::size_t>(next_x);
+    return true;
+}
+
+void TerrainMappingNode::cellCenterLocked(
+    const std::size_t index,
+    double &x,
+    double &y
+) const {
+
+    std::size_t grid_x = 0U;
+    std::size_t grid_y = 0U;
+    if (!indexToGridLocked(index, grid_x, grid_y)) {
+        x = 0.0;
+        y = 0.0;
+        return;
+    }
+    x = terrain_origin_x_ +
+        (static_cast<double>(grid_x) + 0.5) * resolution_;
+    y = terrain_origin_y_ +
+        (static_cast<double>(grid_y) + 0.5) * resolution_;
+}
+
+bool TerrainMappingNode::isOpenGroundCell(const TerrainCell &cell) const {
+
+    return cell.ground_valid && !cell.ceiling_valid && !cell.obstacle_valid;
+}
+
+/**
+ * @brief 匹配或分配特征ID。
+ * @param x 特征的x坐标。
+ * @param y 特征的y坐标。
+ * @param previous 之前跟踪的特征列表。
+ * @param used 用于标记已使用特征的列表。
+ * @return 匹配或分配的特征ID。
+ */
+std::uint32_t TerrainMappingNode::matchOrAllocateFeatureId(
+    const double x,
+    const double y,
+    const std::vector<TrackedFeature> &previous,
+    std::vector<char> &used
+) {
+
+    int best_index = -1;
+    double best_distance_sq =
+        feature_track_distance_ * feature_track_distance_;
+    for (std::size_t index = 0U; index < previous.size(); ++ index) {
+
+        if (index < used.size() && used[index])
+            continue;
+        const double dx = previous[index].x - x;
+        const double dy = previous[index].y - y;
+        const double distance_sq = dx * dx + dy * dy;
+        if (distance_sq > best_distance_sq)
+            continue;
+        best_distance_sq = distance_sq;
+        best_index = static_cast<int>(index);
+    }
+    if (best_index >= 0) {
+
+        if (static_cast<std::size_t>(best_index) < used.size())
+            used[static_cast<std::size_t>(best_index)] = 1;
+        return previous[static_cast<std::size_t>(best_index)].id;
+    }
+    return next_feature_id_++;
+}
+
+void TerrainMappingNode::resetCoveredFeatureTrackingLocked() {
+
+    extracted_regions_.clear();
+    extracted_portals_.clear();
+    tracked_regions_.clear();
+    tracked_portals_.clear();
+    next_feature_id_ = 1U;
+}
+
+// 更新覆盖特征。
+void TerrainMappingNode::updateCoveredFeaturesLocked() {
+
+    extracted_regions_.clear();
+    extracted_portals_.clear();
+    if (!terrain_grid_initialized_ || terrain_grid_.empty() ||
+        terrain_grid_width_cells_ == 0U)
+        return;
+
+    constexpr int kDx8[8] = {1, 1, 0, -1, -1, -1, 0, 1};
+    constexpr int kDy8[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+    constexpr int kDx4[4] = {1, 0, -1, 0};
+    constexpr int kDy4[4] = {0, 1, 0, -1};
+
+    const double min_area = min_covered_region_area_ > 0.0
+        ? min_covered_region_area_
+        : robot_footprint_width_ * robot_footprint_width_;
+    const auto min_region_cells = static_cast<std::size_t>(std::max(
+        1.0,
+        std::ceil(min_area / (resolution_ * resolution_))));
+
+    std::vector<int> region_labels(terrain_grid_.size(), -1);
+    std::vector<std::vector<std::size_t>> region_cells;
+    for (std::size_t seed = 0U; seed < terrain_grid_.size(); ++ seed) {
+
+        if (region_labels[seed] != -1 ||
+            !terrain_grid_[seed].covered_traversable)
+            continue;
+
+        // BFS 遍历连通区域，计算连通块，若面积足够大则记录
+        std::vector<std::size_t> component;
+        std::queue<std::size_t> pending;
+        region_labels[seed] = static_cast<int>(region_cells.size());
+        pending.push(seed);
+        while (!pending.empty()) {
+
+            const std::size_t current = pending.front();
+            pending.pop();
+            component.push_back(current);
+            for (int neighbor = 0; neighbor < 8; ++neighbor) {
+
+                std::size_t next_index = 0U;
+                if (!offsetIndexLocked(
+                        current,
+                        kDx8[neighbor],
+                        kDy8[neighbor],
+                        next_index))
+                    continue;
+                if (region_labels[next_index] != -1 ||
+                    !terrain_grid_[next_index].covered_traversable)
+                    continue;
+                region_labels[next_index] =
+                    static_cast<int>(region_cells.size());
+                pending.push(next_index);
+            }
+        }
+        // 若连通块面积不足，则标记为无效
+        if (component.size() < min_region_cells) {
+
+            for (const auto cell_index : component)
+                region_labels[cell_index] = -2;
+            continue;
+        }
+        region_cells.push_back(std::move(component));
+    }
+
+    struct PendingRegion {
+        std::vector<std::size_t> cells;
+        double x{0.0};
+        double y{0.0};
+        double z{0.0};
+        double area{0.0};
+    };
+    struct PendingPortal {
+        std::size_t region_index{0U};
+        std::vector<std::size_t> cells;
+        double x{0.0};
+        double y{0.0};
+        double z{0.0};
+        double yaw{0.0};
+        double width{0.0};
+        float confidence{0.0F};
+    };
+
+    // 计算连通块的信息
+    std::vector<PendingRegion> pending_regions;
+    pending_regions.reserve(region_cells.size());
+    for (const auto &cells : region_cells) {
+
+        PendingRegion region;
+        region.cells = cells;
+        double z_sum = 0.0;
+        std::size_t z_count = 0U;
+        for (const auto cell_index : cells) {
+
+            double x = 0.0;
+            double y = 0.0;
+            cellCenterLocked(cell_index, x, y);
+            region.x += x;
+            region.y += y;
+            if (terrain_grid_[cell_index].ground_valid &&
+                std::isfinite(terrain_grid_[cell_index].ground_z)) {
+
+                z_sum += static_cast<double>(
+                    terrain_grid_[cell_index].ground_z);
+                ++ z_count;
+            }
+        }
+        const auto count = static_cast<double>(cells.size());
+        region.x /= count;
+        region.y /= count;
+        region.z = z_count > 0U ? z_sum / static_cast<double>(z_count) : 0.0;
+        region.area = count * resolution_ * resolution_;
+        pending_regions.push_back(std::move(region));
+    }
+
+    // 在每个 covered region 上提取 portal（从露天地面进入覆盖区域的入口）。
+    // TerrainPortal.pose +x 指向从露天侧进入区域内部。
+    std::vector<PendingPortal> pending_portals;
+    for (std::size_t region_index = 0U;
+         region_index < pending_regions.size();
+         ++ region_index) {
+
+        const auto &region = pending_regions[region_index];
+
+        // 1) 找边界候选格：region 内且 4 邻域存在 isOpenGroundCell（无顶、有地、非障碍）。
+        std::vector<std::size_t> portal_candidates;
+        portal_candidates.reserve(region.cells.size());
+        for (const auto cell_index : region.cells) {
+
+            bool touches_open = false;
+            for (int neighbor = 0; neighbor < 4; ++ neighbor) {
+
+                std::size_t next_index = 0U;
+                if (!offsetIndexLocked(
+                        cell_index,
+                        kDx4[neighbor],
+                        kDy4[neighbor],
+                        next_index))
+                    continue;
+                if (isOpenGroundCell(terrain_grid_[next_index])) {
+
+                    touches_open = true;
+                    break;
+                }
+            }
+            if (touches_open)
+                portal_candidates.push_back(cell_index);
+        }
+
+        // 2) 8 邻域 BFS 把相邻候选格合并为一个 portal 簇（同一 region 可有多个入口）。
+        std::vector<char> is_portal_seed(terrain_grid_.size(), 0);
+        for (const auto cell_index : portal_candidates)
+            is_portal_seed[cell_index] = 1;
+        std::vector<char> portal_visited(terrain_grid_.size(), 0);
+        for (const auto seed : portal_candidates) {
+
+            if (portal_visited[seed])
+                continue;
+            std::vector<std::size_t> cluster;
+            std::queue<std::size_t> pending;
+            portal_visited[seed] = 1;
+            pending.push(seed);
+            while (!pending.empty()) {
+
+                const std::size_t current = pending.front();
+                pending.pop();
+                cluster.push_back(current);
+                for (int neighbor = 0; neighbor < 8; ++neighbor) {
+
+                    std::size_t next_index = 0U;
+                    if (!offsetIndexLocked(
+                            current,
+                            kDx8[neighbor],
+                            kDy8[neighbor],
+                            next_index))
+                        continue;
+                    if (portal_visited[next_index] || !is_portal_seed[next_index])
+                        continue;
+                    portal_visited[next_index] = 1;
+                    pending.push(next_index);
+                }
+            }
+
+            // 3) 计算 portal 位姿：质心 + 从露天侧指向区域内部的 yaw。
+            PendingPortal portal;
+            portal.region_index = region_index;
+            portal.cells = cluster;
+            double heading_x = 0.0;
+            double heading_y = 0.0;
+            double z_sum = 0.0;
+            std::size_t z_count = 0U;
+            for (const auto cell_index : cluster) {
+
+                double x = 0.0;
+                double y = 0.0;
+                cellCenterLocked(cell_index, x, y);
+                portal.x += x;
+                portal.y += y;
+                if (terrain_grid_[cell_index].ground_valid &&
+                    std::isfinite(terrain_grid_[cell_index].ground_z)) {
+
+                    z_sum += static_cast<double>(
+                        terrain_grid_[cell_index].ground_z);
+                    ++ z_count;
+                }
+                // 对每个邻接露天格累加 (portal格 - 露天格)，平均后得进入方向。
+                for (int neighbor = 0; neighbor < 4; ++neighbor) {
+
+                    std::size_t next_index = 0U;
+                    if (!offsetIndexLocked(
+                            cell_index,
+                            kDx4[neighbor],
+                            kDy4[neighbor],
+                            next_index))
+                        continue;
+                    if (!isOpenGroundCell(terrain_grid_[next_index]))
+                        continue;
+                    double open_x = 0.0;
+                    double open_y = 0.0;
+                    cellCenterLocked(next_index, open_x, open_y);
+                    heading_x += x - open_x;
+                    heading_y += y - open_y;
+                }
+            }
+            const auto count = static_cast<double>(cluster.size());
+            portal.x /= count;
+            portal.y /= count;
+            portal.z = z_count > 0U
+                ? z_sum / static_cast<double>(z_count)
+                : region.z;
+            // 边界格没有露天邻居时，退化为 region 质心指向 portal 质心。
+            if (heading_x == 0.0 && heading_y == 0.0) {
+
+                heading_x = region.x - portal.x;
+                heading_y = region.y - portal.y;
+            }
+            const double heading_norm = std::hypot(heading_x, heading_y);
+            if (heading_norm < 1e-6)
+                continue;
+            portal.yaw = std::atan2(heading_y, heading_x);
+
+            // 4) 在垂直于 yaw 的方向上投影 cluster，得 portal 开口宽度。
+            const double perp_x = -std::sin(portal.yaw);
+            const double perp_y = std::cos(portal.yaw);
+            double min_proj = std::numeric_limits<double>::infinity();
+            double max_proj = -std::numeric_limits<double>::infinity();
+            for (const auto cell_index : cluster) {
+
+                double x = 0.0;
+                double y = 0.0;
+                cellCenterLocked(cell_index, x, y);
+                const double proj = (x - portal.x) * perp_x +
+                    (y - portal.y) * perp_y;
+                min_proj = std::min(min_proj, proj);
+                max_proj = std::max(max_proj, proj);
+            }
+            portal.width = max_proj - min_proj + resolution_;
+
+            // 5) 过滤窄于 robot footprint 的入口；confidence 随开口宽度增大。
+            if (portal.width + 1e-6 < robot_footprint_width_)
+                continue;
+            portal.confidence = static_cast<float>(std::clamp(
+                portal.width / (robot_footprint_width_ + 2.0 * resolution_),
+                0.0,
+                1.0));
+            pending_portals.push_back(std::move(portal));
+        }
+    }
+
+    const auto previous_regions = tracked_regions_;
+    const auto previous_portals = tracked_portals_;
+    std::vector<char> used_regions(previous_regions.size(), 0);
+    std::vector<char> used_portals(previous_portals.size(), 0);
+    tracked_regions_.clear();
+    tracked_portals_.clear();
+    extracted_regions_.reserve(pending_regions.size());
+    extracted_portals_.reserve(pending_portals.size());
+
+    // 为每个待处理区域分配一个特征 ID。
+    std::vector<std::uint32_t> region_ids(pending_regions.size(), 0U);
+    for (std::size_t index = 0U; index < pending_regions.size(); ++ index) {
+
+        ExtractedCoveredRegion region;
+        region.x = pending_regions[index].x;
+        region.y = pending_regions[index].y;
+        region.z = pending_regions[index].z;
+        region.area = pending_regions[index].area;
+        region.cells = pending_regions[index].cells;
+        region.id = matchOrAllocateFeatureId(
+            region.x,
+            region.y,
+            previous_regions,
+            used_regions);
+        region_ids[index] = region.id;
+        tracked_regions_.push_back({region.id, region.x, region.y});
+        extracted_regions_.push_back(std::move(region));
+    }
+
+    // 为每个待处理门户分配一个特征 ID。
+    for (auto &pending : pending_portals) {
+
+        ExtractedPortal portal;
+        portal.region_id = region_ids[pending.region_index];
+        portal.x = pending.x;
+        portal.y = pending.y;
+        portal.z = pending.z;
+        portal.yaw = pending.yaw;
+        portal.width = pending.width;
+        portal.confidence = pending.confidence;
+        portal.id = matchOrAllocateFeatureId(
+            portal.x,
+            portal.y,
+            previous_portals,
+            used_portals);
+        tracked_portals_.push_back({portal.id, portal.x, portal.y});
+        extracted_regions_[pending.region_index].portal_ids.push_back(
+            portal.id);
+        extracted_portals_.push_back(std::move(portal));
+    }
+}
+
+void TerrainMappingNode::fillCoveredKeepoutLocked(
+    std::vector<std::int8_t> &data
+) const {
+
+    data.assign(
+        terrain_grid_.size(),
+        static_cast<std::int8_t>(-1));
+    if (!terrain_grid_initialized_ || terrain_grid_.empty())
+        return;
+
+    bool keepout_enabled = covered_keepout_enable_;
+    try {
+
+        keepout_enabled =
+            get_parameter("covered_keepout_enable").get_value<bool>();
+    } catch (const rclcpp::exceptions::ParameterNotDeclaredException &) {
+
+        keepout_enabled = covered_keepout_enable_;
+    }
+
+    // 生成 /terrain/covered_keepout 地图，用于调整路径规划对隧洞内的规划，使其只能从 portal 进入
+    std::vector<char> mask(terrain_grid_.size(), 0);
+    if (keepout_enabled) {
+
+        for (std::size_t index = 0U; index < terrain_grid_.size(); ++ index) {
+
+            if (terrain_grid_[index].covered_traversable)
+                mask[index] = 1;
+        }
+        std::vector<char> dilated = mask;
+        constexpr int kDx8[8] = {1, 1, 0, -1, -1, -1, 0, 1};
+        constexpr int kDy8[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+        // 膨胀
+        for (std::size_t step = 0U;
+             step < covered_keepout_inflation_cells_;
+             ++ step) {
+
+            const auto previous = dilated;
+            for (std::size_t index = 0U; index < previous.size(); ++index) {
+
+                if (!previous[index])
+                    continue;
+                for (int neighbor = 0; neighbor < 8; ++neighbor) {
+
+                    std::size_t next_index = 0U;
+                    if (!offsetIndexLocked(
+                            index,
+                            kDx8[neighbor],
+                            kDy8[neighbor],
+                            next_index))
+                        continue;
+                    dilated[next_index] = 1;
+                }
+            }
+        }
+        mask = std::move(dilated);
+    }
+
+    for (std::size_t index = 0U; index < terrain_grid_.size(); ++ index) {
+
+        if (mask[index]) {
+
+            data[index] = 100;
+            continue;
+        }
+        if (terrain_grid_[index].ground_valid)
+            data[index] = 0;
+    }
+}
+
+void TerrainMappingNode::initializeOccupancyGridLocked(
+    nav_msgs::msg::OccupancyGrid &grid,
+    const std_msgs::msg::Header &source_header
+) const {
+
+    grid.header = source_header;
+    grid.header.frame_id = odom_frame_;
+    grid.info.resolution = static_cast<float>(resolution_);
+    grid.info.width = static_cast<std::uint32_t>(terrain_grid_width_cells_);
+    grid.info.height = static_cast<std::uint32_t>(terrain_grid_height_cells_);
+    grid.info.origin.position.x = terrain_origin_x_;
+    grid.info.origin.position.y = terrain_origin_y_;
+    grid.info.origin.orientation.w = 1.0;
+    grid.data.assign(
+        terrain_grid_.size(),
+        static_cast<std::int8_t>(-1));
+}
+
+namespace {
+
+geometry_msgs::msg::Quaternion yawToQuaternion(const double yaw) {
+
+    geometry_msgs::msg::Quaternion orientation;
+    orientation.z = std::sin(yaw * 0.5);
+    orientation.w = std::cos(yaw * 0.5);
+    return orientation;
+}
+
+}  // namespace
+
+void TerrainMappingNode::publishTerrainFeatures(
+    const CloudMsg &source_cloud
+) {
+
+    if (!publish_terrain_features_ || !features_publisher_)
+        return;
+
+    small_point_lio_interfaces::msg::TerrainFeatures message;
+    message.header = source_cloud.header;
+    message.header.frame_id = odom_frame_;
+    message.regions.reserve(extracted_regions_.size());
+    message.portals.reserve(extracted_portals_.size());
+    for (const auto &region : extracted_regions_) {
+
+        small_point_lio_interfaces::msg::TerrainCoveredRegion item;
+        item.id = region.id;
+        item.centroid.x = region.x;
+        item.centroid.y = region.y;
+        item.centroid.z = region.z;
+        item.area = static_cast<float>(region.area);
+        item.portal_ids = region.portal_ids;
+        message.regions.push_back(std::move(item));
+    }
+    for (const auto &portal : extracted_portals_) {
+
+        small_point_lio_interfaces::msg::TerrainPortal item;
+        item.id = portal.id;
+        item.pose.header = message.header;
+        item.pose.pose.position.x = portal.x;
+        item.pose.pose.position.y = portal.y;
+        item.pose.pose.position.z = portal.z;
+        item.pose.pose.orientation = yawToQuaternion(portal.yaw);
+        item.width = static_cast<float>(portal.width);
+        item.region_id = portal.region_id;
+        item.confidence = portal.confidence;
+        message.portals.push_back(std::move(item));
+    }
+    features_publisher_->publish(message);
+}
+
+void TerrainMappingNode::publishFeatureMarkers(
+    const CloudMsg &source_cloud
+) {
+
+    if (!publish_feature_markers_ || !feature_marker_publisher_)
+        return;
+
+    visualization_msgs::msg::MarkerArray array;
+    visualization_msgs::msg::Marker clear;
+    clear.header = source_cloud.header;
+    clear.header.frame_id = odom_frame_;
+    clear.ns = "terrain_features";
+    clear.action = visualization_msgs::msg::Marker::DELETEALL;
+    array.markers.push_back(clear);
+
+    for (const auto &region : extracted_regions_) {
+
+        visualization_msgs::msg::Marker marker;
+        marker.header = clear.header;
+        marker.ns = "terrain_covered_regions";
+        marker.id = static_cast<int>(region.id);
+        marker.type = visualization_msgs::msg::Marker::SPHERE;
+        marker.action = visualization_msgs::msg::Marker::ADD;
+        marker.pose.position.x = region.x;
+        marker.pose.position.y = region.y;
+        marker.pose.position.z = region.z + 0.15;
+        marker.pose.orientation.w = 1.0;
+        const double scale = std::max(0.20, std::sqrt(region.area) * 0.25);
+        marker.scale.x = scale;
+        marker.scale.y = scale;
+        marker.scale.z = 0.12;
+        marker.color.r = 0.2F;
+        marker.color.g = 0.6F;
+        marker.color.b = 1.0F;
+        marker.color.a = 0.8F;
+        array.markers.push_back(marker);
+    }
+    for (const auto &portal : extracted_portals_) {
+
+        visualization_msgs::msg::Marker arrow;
+        arrow.header = clear.header;
+        arrow.ns = "terrain_portals";
+        arrow.id = static_cast<int>(portal.id);
+        arrow.type = visualization_msgs::msg::Marker::ARROW;
+        arrow.action = visualization_msgs::msg::Marker::ADD;
+        arrow.pose.position.x = portal.x;
+        arrow.pose.position.y = portal.y;
+        arrow.pose.position.z = portal.z + 0.20;
+        arrow.pose.orientation = yawToQuaternion(portal.yaw);
+        arrow.scale.x = std::max(0.40, portal.width * 0.5);
+        arrow.scale.y = 0.08;
+        arrow.scale.z = 0.08;
+        arrow.color.r = 1.0F;
+        arrow.color.g = 0.55F;
+        arrow.color.b = 0.1F;
+        arrow.color.a = 1.0F;
+        array.markers.push_back(arrow);
+
+        visualization_msgs::msg::Marker label;
+        label.header = clear.header;
+        label.ns = "terrain_portal_labels";
+        label.id = static_cast<int>(portal.id);
+        label.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+        label.action = visualization_msgs::msg::Marker::ADD;
+        label.pose.position.x = portal.x;
+        label.pose.position.y = portal.y;
+        label.pose.position.z = portal.z + 0.45;
+        label.pose.orientation.w = 1.0;
+        label.scale.z = 0.18;
+        label.color.r = 1.0F;
+        label.color.g = 1.0F;
+        label.color.b = 1.0F;
+        label.color.a = 1.0F;
+        label.text = "portal " + std::to_string(portal.id);
+        array.markers.push_back(label);
+    }
+    feature_marker_publisher_->publish(array);
+}
+
 void TerrainMappingNode::publishInitialGroundPlane(
     const CloudMsg &source_cloud
 ) {
@@ -2548,6 +3290,55 @@ void TerrainMappingNode::publishDebugOutputs(
             }
         }
         covered_map_publisher_->publish(covered_map);
+    }
+
+    const bool publish_nav_outputs = publish_nav_cost_map_ ||
+        publish_covered_keepout_ ||
+        publish_terrain_features_ ||
+        publish_feature_markers_;
+    if (publish_nav_outputs) {
+
+        nav_msgs::msg::OccupancyGrid nav_cost_map;
+        nav_msgs::msg::OccupancyGrid covered_keepout;
+        bool maps_ready = false;
+        {
+            std::lock_guard<std::mutex> lock(terrain_mutex_);
+            if (terrain_grid_initialized_) {
+
+                if (publish_terrain_features_ || publish_feature_markers_)
+                    updateCoveredFeaturesLocked();
+                if (publish_nav_cost_map_ && nav_cost_map_publisher_) {
+
+                    initializeOccupancyGridLocked(
+                        nav_cost_map,
+                        source_cloud.header);
+                    for (std::size_t index = 0U;
+                         index < terrain_grid_.size();
+                         ++index) {
+
+                        nav_cost_map.data[index] =
+                            computeNavCost(terrain_grid_[index]);
+                    }
+                }
+                if (publish_covered_keepout_ && covered_keepout_publisher_) {
+
+                    initializeOccupancyGridLocked(
+                        covered_keepout,
+                        source_cloud.header);
+                    fillCoveredKeepoutLocked(covered_keepout.data);
+                }
+                maps_ready = true;
+            }
+        }
+        if (maps_ready) {
+
+            if (publish_nav_cost_map_ && nav_cost_map_publisher_)
+                nav_cost_map_publisher_->publish(nav_cost_map);
+            if (publish_covered_keepout_ && covered_keepout_publisher_)
+                covered_keepout_publisher_->publish(covered_keepout);
+            publishTerrainFeatures(source_cloud);
+            publishFeatureMarkers(source_cloud);
+        }
     }
 }
 

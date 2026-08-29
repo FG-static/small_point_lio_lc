@@ -9,13 +9,14 @@ closure detection, pose-graph optimization, global map reconstruction, and a
 closed-loop local tracking-map feedback mechanism that corrects frontend drift
 online.
 
-The system runs as a ROS 2 workspace with three packages:
+The system runs as a ROS 2 workspace with four packages:
 
 | Package | Role |
 |---|---|
 | `small_point_lio` | Frontend: LiDAR-inertial odometry (ESKF + iVox) |
 | `small_point_lio_pgo` | Backend: loop closure, PGO, global map, local map feedback |
-| `small_point_lio_interfaces` | Versioned messages bridging frontend and backend |
+| `small_point_lio_map_tools` | Local rolling terrain map, nav cost, covered keepout, portals |
+| `small_point_lio_interfaces` | Versioned messages bridging frontend, backend, and terrain |
 
 ## Architecture
 
@@ -116,7 +117,7 @@ the frontend confirms the map version switch.
 ```bash
 source /opt/ros/jazzy/setup.sh
 cd <workspace-root>   # the directory containing this README
-colcon build --packages-select small_point_lio_interfaces small_point_lio small_point_lio_pgo
+colcon build --packages-select small_point_lio_interfaces small_point_lio small_point_lio_pgo small_point_lio_map_tools
 source install/setup.bash
 ```
 
@@ -236,8 +237,45 @@ The terrain node publishes `/terrain/traversability_map` as a
 ground, slope, and obstacle results. Cells without reliable ground remain
 `-1`; confirmed obstacles or slopes at `lethal_slope_deg` become `100`; other
 valid ground is mapped to `0~99` between `preferred_slope_deg` and
-`lethal_slope_deg`. The node performs no obstacle inflation and this topic is
-not yet implemented as a Nav2 costmap plugin.
+`lethal_slope_deg`. The node performs no obstacle inflation. This debug topic
+is not a Nav2 input.
+
+### Planner nav cost, covered keepout, and portals
+
+Path planning and mission decisions use two separate channels.
+
+`/terrain/nav_cost_map` is the OccupancyGrid for Nav2 `StaticLayer`. It reuses
+the traversability encoding and additionally marks insufficient overhead
+clearance as `100`. Covered-traversable interiors stay at the slope cost only
+(`0` on flat ground). Do not subscribe `/terrain/covered_map` or
+`/terrain/clearance_map` from a costmap layer: `50` is a debug label, not a
+planner cost.
+
+`/terrain/covered_keepout` marks covered-traversable cells (plus an optional
+one-cell ring) as `100` so a Nav2 `KeepoutFilter` can forbid entering tunnels
+during patrol. Set `covered_keepout_enable` to `false` when a mission must
+enter a covered region. `/terrain/features`
+(`small_point_lio_interfaces/TerrainFeatures`) lists covered regions and
+portal poses in the current raster frame (`odom` today). Portal `+x` points
+from open ground into the covered interior. IDs are short-lived nearest-neighbor
+tracks in the rolling window.
+
+These grids stay in `odom`. Do not mosaic them into `map` across PGO jumps; a
+later map-frame rasterizer should republish poses in `map` with stable ids.
+
+A minimal local costmap config lives in
+`small_point_lio_map_tools/config/nav2_local_costmap.yaml`. With the frontend
+publishing `odom -> base_link`, run:
+
+```bash
+ros2 launch small_point_lio_pgo small_point_lio_pgo.launch.py \
+  enable_terrain_mapping:=true
+ros2 launch small_point_lio_map_tools terrain_nav2_local.launch.py
+```
+
+`trinary_costmap` is `false` so slope costs in `1~99` survive StaticLayer.
+Toggle the keepout filter with `covered_keepout_enable` on the terrain node,
+or by disabling `covered_keepout_filter` on the costmap.
 
 ### Covered-structure candidates and clearance maps
 
@@ -260,8 +298,8 @@ display mapping.
 
 The current Z layers contain point hits but no ray-traced free-space evidence,
 so value `50` is only a covered/tunnel candidate. It does not prove that a
-complete tunnel is safely connected. Region clustering, entrances/exits,
-portals, topological paths, and Nav2 integration are intentionally deferred.
+complete tunnel is safely connected. Portal poses in `/terrain/features` are
+the same class of candidate. Region topology for `nav2_route` is deferred.
 
 The default launches automatically use the installed shared file, so the six
 scalar launch arguments are no longer required:
@@ -440,6 +478,13 @@ Published by the backend feedback node. Contains a versioned point cloud for
 the frontend to rebuild its iVox, along with the source correction sequence,
 PGO graph version, anchor keyframe ID, and trigger reason.
 
+### `TerrainFeatures`
+
+Published by the terrain node on `/terrain/features`. Contains covered-region
+centroids and portal poses in `header.frame_id` (the current raster frame,
+`odom` for the local mapper). Portal `+x` points into the covered interior.
+This is a decision-layer message, not a costmap.
+
 ## Project Structure
 
 ```
@@ -467,10 +512,17 @@ small_point_lio_lc/
 │   ├── include/small_point_lio_pgo/ # Headers
 │   ├── src/                         # Node implementations
 │   └── third_party/lidar_iris/      # LidarIris descriptor
-└── small_point_lio_interfaces/      # Message definitions
-    └── msg/
-        ├── ScanToMapCorrection.msg
-        └── LocalTrackingMap.msg
+├── small_point_lio_interfaces/      # Message definitions
+│   └── msg/
+│       ├── ScanToMapCorrection.msg
+│       ├── LocalTrackingMap.msg
+│       ├── TerrainCoveredRegion.msg
+│       ├── TerrainPortal.msg
+│       └── TerrainFeatures.msg
+└── small_point_lio_map_tools/       # Local terrain mapping
+    ├── config/                      # Terrain YAML and Nav2 local costmap fragment
+    ├── launch/                      # Optional local costmap launch
+    └── src/                         # Rolling grid, nav cost, portals
 ```
 
 ## Third-party

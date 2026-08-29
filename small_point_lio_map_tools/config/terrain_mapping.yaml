@@ -74,6 +74,17 @@ terrain_mapping_node:
     preferred_slope_deg: 10.0 # 舒适坡度
     lethal_slope_deg: 25.0 # 致命坡度
 
+    # 规划用代价图 / 洞口特征。车宽同时用于碎斑过滤和洞口最小宽度。
+    # nav_cost_map 给 Nav2 StaticLayer；covered_map / clearance_map 仍是调试话题。
+    # 局部栅格在 odom。后续 map 系 rasterizer 应重发布 features 位姿，不要贴瓦片。
+    robot_footprint_width: 0.50
+    # 0 表示用车宽平方作为最小覆盖区域面积。
+    min_covered_region_area: 0.0
+    feature_track_distance: 1.50
+    covered_keepout_inflation_cells: 1
+    # 行为树可通过动态参数关掉 keepout，而不改几何 nav_cost_map。
+    covered_keepout_enable: true
+
     # 输出开关。
     publish_filtered_cloud: false
     publish_observed_map: true
@@ -86,3 +97,7 @@ terrain_mapping_node:
     publish_traversability_map: true
     publish_clearance_map: true
     publish_covered_map: true
+    publish_nav_cost_map: true
+    publish_covered_keepout: true
+    publish_terrain_features: true
+    publish_feature_markers: true
