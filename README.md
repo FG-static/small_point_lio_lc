@@ -244,28 +244,35 @@ is not a Nav2 input.
 
 Path planning and mission decisions use two separate channels.
 
-`/terrain/nav_cost_map` is the OccupancyGrid for Nav2 `StaticLayer`. It reuses
-the traversability encoding and additionally marks insufficient overhead
-clearance as `100`. Covered-traversable interiors stay at the slope cost only
-(`0` on flat ground). Do not subscribe `/terrain/covered_map` or
-`/terrain/clearance_map` from a costmap layer: `50` is a debug label, not a
-planner cost.
+`/terrain/nav_cost_map` is the OccupancyGrid for the local costmap
+`StaticLayer`. It reuses the traversability encoding and additionally marks
+insufficient overhead clearance as `100`. Covered-traversable interiors stay
+at the slope cost only (`0` on flat ground). Do not subscribe
+`/terrain/covered_map` or `/terrain/clearance_map` from a costmap layer: `50`
+is a debug label, not a planner cost.
+
+`/terrain/nav_cost_map_permissive` is the same encoding evaluated with the
+h2 (most permissive) form. The global costmap `StaticLayer` subscribes to it
+so global routes go through portals; whether the robot can actually cross is
+decided by the local costmap under the active form plus the portal transit
+flow below.
 
 `/terrain/covered_keepout` marks covered-traversable cells (plus an optional
 one-cell ring) as `100` so a Nav2 `KeepoutFilter` can forbid entering tunnels
 during patrol. Set `covered_keepout_enable` to `false` when a mission must
 enter a covered region. `/terrain/features`
-(`small_point_lio_interfaces/TerrainFeatures`) lists covered regions and
-portal poses in the current raster frame (`odom` today). Portal `+x` points
-from open ground into the covered interior. IDs are short-lived nearest-neighbor
-tracks in the rolling window.
+(`small_point_lio_interfaces/TerrainFeatures`) lists covered regions (with
+`min_clearance` and `robot_inside`) and portal poses in the current raster
+frame (`odom` today). Portal `+x` points from open ground into the covered
+interior; for symmetric thin thresholds one portal is emitted per open side.
+IDs are short-lived nearest-neighbor tracks in the rolling window.
 
 These grids stay in `odom`. Do not mosaic them into `map` across PGO jumps; a
 later map-frame rasterizer should republish poses in `map` with stable ids.
 
-A minimal local costmap config lives in
-`small_point_lio_map_tools/config/nav2_local_costmap.yaml`. With the frontend
-publishing `odom -> base_link`, run:
+A minimal local costmap config (local + global costmap + keepout filter info)
+lives in `small_point_lio_map_tools/config/nav2_local_costmap.yaml`. With the
+frontend publishing `odom -> base_link`, run:
 
 ```bash
 ros2 launch small_point_lio_pgo small_point_lio_pgo.launch.py \
@@ -277,6 +284,44 @@ ros2 launch small_point_lio_map_tools terrain_nav2_local.launch.py
 Toggle the keepout filter with `covered_keepout_enable` on the terrain node,
 or by disabling `covered_keepout_filter` on the costmap.
 
+### Dual-form robots (h1/h2) and the portal transit flow
+
+The robot has two forms: `h1` (tall, default) and `h2` (low). Tunnels with
+clearance in `[h2 + clearance_margin, h1 + clearance_margin)` are lethal in
+the h1 view and passable in the h2 view; below `h2 + clearance_margin` they
+are lethal in both views. Obstacle evidence is accumulated in two height
+bands, `(min_obstacle_height, h2]` and `(h2, h1]`: hits only in the upper
+band mean the h2 form can pass underneath.
+
+- `/robot_form` (`std_msgs/UInt8`, `1 = h1`, `2 = h2`,
+  reliable + transient_local) is the single source of truth for the active
+  form. The adapter node (outside this repo) publishes it after the
+  low-level controller confirms the switch. Switching recomputes and
+  republishes the form-dependent maps immediately.
+- Because portals are extracted from the h2 (permissive) classification, an
+  h2-only portal stays visible while the robot is in h1, so the mission layer
+  can plan the switch before arriving.
+- Regions whose `min_clearance` is h2-only are exempt from the minimum-area
+  filter as long as they are at least robot-width: a thin threshold that
+  forces a form switch must stay visible, while a tall thin beam (passable in
+  h1) is still discarded as a speck.
+
+`portal_transit_node` runs the transit state machine and broadcasts
+`/terrain/transit_status`
+(`small_point_lio_interfaces/TerrainTransitStatus`):
+`APPROACHING -> WAITING_FORM_SWITCH (cannot pass as-is) -> FORM_READY ->
+TRANSITING -> PASSED`, with `BLOCKED_FATAL` when close-range re-observation
+pushes the region clearance below `h2 + clearance_margin`. The node only
+publishes semantic events and toggles `covered_keepout_enable` during the
+transit window; it never talks to the low-level controller. An external
+adapter node maps these events to actuator commands and reports the confirmed
+form back on `/robot_form`.
+
+Low tunnels also poison their observation gaps: cells adjacent to a
+`clearance <= h2 + margin` covered cell without their own top observation are
+treated as lethal (`covered_lethal_dilation_cells`, default `1`, `0` disables)
+so a partially observed low structure cannot pass as free space.
+
 ### Covered-structure candidates and clearance maps
 
 The terrain node also publishes `/terrain/clearance_map` and
@@ -286,8 +331,9 @@ nearest occupied Z layer above the local ground whose hit count reaches
 top structure, so `ceiling_z` and the local-normal `clearance` do not overestimate
 the available space when a layer has thickness. `center_z` remains the layer's
 statistical center for layer merging and other terrain estimation. A cell becomes
-a covered-traversable candidate when its clearance exceeds
-`robot_collision_height + clearance_margin` and it has no confirmed obstacle.
+a covered-traversable candidate for a form when its clearance exceeds that
+form's collision height plus `clearance_margin` and it has no confirmed
+obstacle for that form.
 
 `/terrain/covered_map` uses debug values: `-1` for no reliable ground, `0` for
 no stable overhead hit, `50` for a covered-traversable candidate, and `100` for

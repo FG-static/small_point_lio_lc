@@ -86,8 +86,9 @@ public:
         return static_cast<std::size_t>(std::count_if(
             node.terrain_grid_.cbegin(),
             node.terrain_grid_.cend(),
-            [](const TerrainCell & cell) {
-                return cell.obstacle_valid;
+            [&node](const TerrainCell & cell) {
+                return cell.obstacle_low_count + cell.obstacle_high_count >=
+                    node.min_obstacle_points_;
             }));
     }
 
@@ -176,7 +177,9 @@ public:
     static void configureObstacleExtraction(TerrainMappingNode & node) {
 
         node.min_obstacle_height_ = 0.08;
-        node.robot_collision_height_ = 1.50;
+        node.robot_height_h1_ = 1.50;
+        node.robot_height_h2_ = 0.80;
+        node.robot_form_ = RobotForm::kH1;
         node.obstacle_ground_search_radius_ = 0.30;
         node.min_obstacle_points_ = 3U;
         node.obstacle_hold_time_ns_ = 500000000LL;
@@ -197,7 +200,46 @@ public:
         const TerrainCell & cell
     ) {
 
-        return node.computeTraversabilityCost(cell);
+        return node.computeTraversabilityCost(cell, node.robot_form_);
+    }
+
+    static void setForm(
+        TerrainMappingNode & node,
+        const RobotForm form
+    ) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        node.robot_form_ = form;
+    }
+
+    static void setLethalDilation(
+        TerrainMappingNode & node,
+        const std::size_t cells
+    ) {
+
+        node.covered_lethal_dilation_cells_ = cells;
+    }
+
+    static bool coveredForForm(
+        const TerrainMappingNode & node,
+        const TerrainCell & cell,
+        const RobotForm form
+    ) {
+
+        return node.coveredTraversableForForm(cell, form);
+    }
+
+    static void updateLethalDilation(TerrainMappingNode & node) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        node.updateLethalDilationLocked();
+    }
+
+    static std::vector<TerrainMappingNode::ExtractedCoveredRegion>
+    extractedRegions(const TerrainMappingNode & node) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        return node.extracted_regions_;
     }
 
     static void configureCoveredCandidates(
@@ -207,7 +249,9 @@ public:
     ) {
 
         node.min_obstacle_height_ = 0.08;
-        node.robot_collision_height_ = 1.50;
+        node.robot_height_h1_ = 1.50;
+        node.robot_height_h2_ = 0.80;
+        node.robot_form_ = RobotForm::kH1;
         node.ceiling_min_points_ = ceiling_min_points;
         node.z_layer_merge_threshold_ = z_layer_merge_threshold;
         node.clearance_margin_ = 0.10;
@@ -261,7 +305,8 @@ public:
         std::size_t cell_index = 0U;
         if (!node.worldToGridLocked(x, y, cell_index))
             return std::nullopt;
-        return node.computeTraversabilityCost(node.terrain_grid_.at(cell_index));
+        return node.computeTraversabilityCost(
+                node.terrain_grid_.at(cell_index), node.robot_form_);
     }
 
     static std::int8_t navCost(
@@ -270,6 +315,14 @@ public:
     ) {
 
         return node.computeNavCost(cell);
+    }
+
+    static std::int8_t navCostPermissive(
+        const TerrainMappingNode & node,
+        const TerrainCell & cell
+    ) {
+
+        return node.computeNavCostPermissive(cell);
     }
 
     static std::optional<std::int8_t> navCostAt(
@@ -283,6 +336,19 @@ public:
         if (!node.worldToGridLocked(x, y, cell_index))
             return std::nullopt;
         return node.computeNavCost(node.terrain_grid_.at(cell_index));
+    }
+
+    static std::optional<std::int8_t> navCostPermissiveAt(
+        TerrainMappingNode & node,
+        const double x,
+        const double y
+    ) {
+
+        std::lock_guard<std::mutex> lock(node.terrain_mutex_);
+        std::size_t cell_index = 0U;
+        if (!node.worldToGridLocked(x, y, cell_index))
+            return std::nullopt;
+        return node.computeNavCostPermissive(node.terrain_grid_.at(cell_index));
     }
 
     static std::optional<std::int8_t> keepoutValueAt(
@@ -550,6 +616,85 @@ std::vector<TerrainPoint> makeTunnelEntranceCloud(
                     x,
                     y,
                     0.20F * static_cast<float>(z_index)});
+            }
+        }
+    }
+    return points;
+}
+
+// 与 makeTunnelEntranceCloud 相同的几何，但顶部高度可调：
+// 用于双形态净空判定（h2-only 隧洞、h2 也过不去的低洞）。
+std::vector<TerrainPoint> makeTunnelWithCeilingCloud(const float ceiling_z) {
+
+    std::vector<TerrainPoint> points;
+    for (int y_index = -15; y_index <= 15; ++y_index) {
+
+        for (int x_index = -15; x_index <= 35; ++x_index) {
+
+            const float x = 0.05F + 0.10F * static_cast<float>(x_index);
+            const float y = 0.05F + 0.10F * static_cast<float>(y_index);
+            points.push_back({x, y, 0.0F});
+
+            const bool inside_tunnel = x >= 1.05F && std::abs(y) <= 0.55F;
+            if (inside_tunnel) {
+
+                points.push_back({x, y, ceiling_z});
+                points.push_back({x, y, ceiling_z + 0.02F});
+            }
+
+            const bool entrance_wall = std::abs(x - 1.05F) < 0.01F &&
+                std::abs(y) >= 0.65F;
+            const bool side_wall = x >= 1.05F &&
+                std::abs(std::abs(y) - 0.65F) < 0.01F;
+            if (!entrance_wall && !side_wall)
+                continue;
+
+            for (int z_index = 1; z_index <= 7; ++z_index) {
+
+                points.push_back({
+                    x,
+                    y,
+                    0.20F * static_cast<float>(z_index)});
+            }
+        }
+    }
+    return points;
+}
+
+// 墙上一条 1 m 宽、1 格深的薄门槛：净空 1.2 m 落在 [h2+margin, h1+margin)。
+// 面积 0.09 m²（9 格）低于默认最小区域面积，但 h1 过不去，应豁免。
+std::vector<TerrainPoint> makeThinThresholdCloud() {
+
+    std::vector<TerrainPoint> points;
+    for (int y_index = -12; y_index <= 12; ++y_index) {
+
+        for (int x_index = -10; x_index <= 12; ++x_index) {
+
+            const float x = 0.05F + 0.10F * static_cast<float>(x_index);
+            const float y = 0.05F + 0.10F * static_cast<float>(y_index);
+            points.push_back({x, y, 0.0F});
+
+            // 墙：x = 1.05 一列，中间留 1 m 宽开口（|y| <= 0.45）。
+            const bool wall = std::abs(x - 1.05F) < 0.01F &&
+                std::abs(y) >= 0.55F;
+            if (wall) {
+
+                for (int z_index = 1; z_index <= 7; ++z_index) {
+
+                    points.push_back({
+                        x,
+                        y,
+                        0.20F * static_cast<float>(z_index)});
+                }
+            }
+
+            // 门槛顶：开口内 x = 1.05 一列，净空 1.2 m。
+            const bool threshold_top = std::abs(y) <= 0.45F &&
+                std::abs(x - 1.05F) < 0.01F;
+            if (threshold_top) {
+
+                points.push_back({x, y, 1.20F});
+                points.push_back({x, y, 1.22F});
             }
         }
     }
@@ -1211,8 +1356,9 @@ TEST_F(TerrainMappingNodeTest, DetectsObstacleAboveFlatGround) {
 
     const auto cell = TerrainMappingTestPeer::cellAt(*node, 0.85, 0.05);
     ASSERT_TRUE(cell.has_value());
-    EXPECT_TRUE(cell->obstacle_valid);
-    EXPECT_EQ(cell->obstacle_point_count, 3U);
+    EXPECT_TRUE(cell->obstacle_low_count >= 3U);
+    EXPECT_EQ(cell->obstacle_low_count, 3U);
+    EXPECT_EQ(cell->obstacle_high_count, 0U);
     EXPECT_NEAR(cell->obstacle_max_height, 0.32F, 1e-4F);
     EXPECT_EQ(TerrainMappingTestPeer::obstacleCellCount(*node), 1U);
 }
@@ -1274,8 +1420,8 @@ TEST_F(TerrainMappingNodeTest, RequiresMultipleObstacleHits) {
 
     const auto cell = TerrainMappingTestPeer::cellAt(*node, 0.85, 0.05);
     ASSERT_TRUE(cell.has_value());
-    EXPECT_FALSE(cell->obstacle_valid);
-    EXPECT_EQ(cell->obstacle_point_count, 1U);
+    EXPECT_FALSE(cell->obstacle_low_count >= 3U);
+    EXPECT_EQ(cell->obstacle_low_count, 1U);
 }
 
 TEST_F(TerrainMappingNodeTest, DoesNotClassifyObstacleWithoutGround) {
@@ -1370,7 +1516,8 @@ TEST_F(TerrainMappingNodeTest, ExpiresStaleObstacleEvidence) {
     EXPECT_EQ(TerrainMappingTestPeer::obstacleCellCount(*node), 0U);
     const auto cell = TerrainMappingTestPeer::cellAt(*node, 0.85, 0.05);
     ASSERT_TRUE(cell.has_value());
-    EXPECT_EQ(cell->obstacle_point_count, 0U);
+    EXPECT_EQ(cell->obstacle_low_count, 0U);
+    EXPECT_EQ(cell->obstacle_high_count, 0U);
 }
 
 TEST_F(TerrainMappingNodeTest, ComputesSimpleTraversabilityCosts) {
@@ -1392,7 +1539,7 @@ TEST_F(TerrainMappingNodeTest, ComputesSimpleTraversabilityCosts) {
     EXPECT_EQ(TerrainMappingTestPeer::traversabilityCost(*node, cell), 100);
 
     cell.slope_deg = 0.0F;
-    cell.obstacle_valid = true;
+    cell.obstacle_low_count = 3U;
     EXPECT_EQ(TerrainMappingTestPeer::traversabilityCost(*node, cell), 100);
 }
 
@@ -1424,7 +1571,11 @@ TEST_F(TerrainMappingNodeTest, ExtractsNearestStableCeilingCandidate) {
     EXPECT_TRUE(cell.ceiling_valid);
     EXPECT_FLOAT_EQ(cell.ceiling_z, 1.55F);
     EXPECT_FLOAT_EQ(cell.clearance, 1.55F);
-    EXPECT_FALSE(cell.covered_traversable);
+    // 净空 1.55 落在 [h2+margin, h1+margin)：h1 过不去、h2 能过。
+    EXPECT_FALSE(TerrainMappingTestPeer::coveredForForm(
+        *node, cell, RobotForm::kH1));
+    EXPECT_TRUE(TerrainMappingTestPeer::coveredForForm(
+        *node, cell, RobotForm::kH2));
 }
 
 TEST_F(TerrainMappingNodeTest, ClassifiesSimpleCoveredMapStates) {
@@ -1445,11 +1596,16 @@ TEST_F(TerrainMappingNodeTest, ClassifiesSimpleCoveredMapStates) {
     EXPECT_EQ(TerrainMappingTestPeer::coveredMapValue(*node, cell), 50);
     EXPECT_EQ(TerrainMappingTestPeer::clearanceMapValue(*node, cell), 20);
 
+    // covered_map 是 h2 最宽松视角：净空 1.60 对 h1 致命，但 h2 视角是候选。
     cell.clearance = 1.60F;
+    EXPECT_EQ(TerrainMappingTestPeer::coveredMapValue(*node, cell), 50);
+
+    // 低于 h2+margin 才是致命。
+    cell.clearance = 0.50F;
     EXPECT_EQ(TerrainMappingTestPeer::coveredMapValue(*node, cell), 100);
 
     cell.clearance = 2.0F;
-    cell.obstacle_valid = true;
+    cell.obstacle_low_count = 3U;
     EXPECT_EQ(TerrainMappingTestPeer::coveredMapValue(*node, cell), 100);
     EXPECT_EQ(TerrainMappingTestPeer::clearanceMapValue(*node, cell), 100);
 }
@@ -1538,7 +1694,8 @@ TEST_F(TerrainMappingNodeTest, UsesLowestPointOfThickCeilingFromSyntheticCloud) 
     EXPECT_TRUE(tunnel_floor->ceiling_valid);
     EXPECT_NEAR(tunnel_floor->ceiling_z, 1.70F, 1e-6F);
     EXPECT_NEAR(tunnel_floor->clearance, 1.70F, 1e-6F);
-    EXPECT_TRUE(tunnel_floor->covered_traversable);
+    EXPECT_TRUE(TerrainMappingTestPeer::coveredForForm(
+        *node, *tunnel_floor, RobotForm::kH1));
     EXPECT_EQ(*tunnel_map, 50);
 }
 
@@ -1558,15 +1715,17 @@ TEST_F(TerrainMappingNodeTest, NavCostKeepsCoveredInteriorFreeAndBlocksLowCleara
     cell.slope_deg = 17.5F;
     EXPECT_EQ(TerrainMappingTestPeer::navCost(*node, cell), 25);
 
+    // 净空 2.0：两种形态都可过的覆盖格，不加额外代价。
     cell.slope_deg = 0.0F;
     cell.ceiling_valid = true;
-    cell.covered_traversable = true;
     cell.clearance = 2.0F;
     EXPECT_EQ(TerrainMappingTestPeer::navCost(*node, cell), 0);
+    EXPECT_EQ(TerrainMappingTestPeer::navCostPermissive(*node, cell), 0);
 
-    cell.covered_traversable = false;
+    // 净空 1.40 落在 [h2+margin, h1+margin)：h1 致命、h2 放行。
     cell.clearance = 1.40F;
     EXPECT_EQ(TerrainMappingTestPeer::navCost(*node, cell), 100);
+    EXPECT_EQ(TerrainMappingTestPeer::navCostPermissive(*node, cell), 0);
     EXPECT_EQ(TerrainMappingTestPeer::traversabilityCost(*node, cell), 0);
 }
 
@@ -1625,6 +1784,222 @@ TEST_F(TerrainMappingNodeTest, ExtractsTunnelPortalAndKeepoutFromSyntheticCloud)
         0.60);
     ASSERT_TRUE(tracked.has_value());
     EXPECT_EQ(tracked->id, first_id);
+}
+
+// 净空 1.2 m 的洞：h1 视角致命、h2 视角放行；形态切换后局部代价立即翻转，
+// permissive 视角（全局规划用）在 h1 形态下就已经放行。
+TEST_F(TerrainMappingNodeTest, DualFormFlipsNavCostForH2OnlyTunnel) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundSupport(*node);
+    TerrainMappingTestPeer::configureObstacleExtraction(*node);
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+    auto odom = makeOdom(0.0, 0.0);
+    odom.position_z = 0.30;
+    std::vector<TerrainPoint> filtered_points;
+
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makeTunnelWithCeilingCloud(1.20F)),
+        odom,
+        filtered_points));
+
+    const auto nav_h1 = TerrainMappingTestPeer::navCostAt(*node, 2.05, 0.05);
+    const auto nav_permissive =
+        TerrainMappingTestPeer::navCostPermissiveAt(*node, 2.05, 0.05);
+    ASSERT_TRUE(nav_h1.has_value());
+    ASSERT_TRUE(nav_permissive.has_value());
+    EXPECT_EQ(*nav_h1, 100);
+    EXPECT_EQ(*nav_permissive, 0);
+
+    TerrainMappingTestPeer::setForm(*node, RobotForm::kH2);
+    const auto nav_h2 = TerrainMappingTestPeer::navCostAt(*node, 2.05, 0.05);
+    ASSERT_TRUE(nav_h2.has_value());
+    EXPECT_EQ(*nav_h2, 0);
+
+    // h2-only 洞口在 h1 形态下也必须出特征，过洞监视才有目标可跟踪。
+    TerrainMappingTestPeer::setForm(*node, RobotForm::kH1);
+    TerrainMappingTestPeer::extractCoveredFeatures(*node);
+    EXPECT_GE(TerrainMappingTestPeer::extractedRegionCount(*node), 1U);
+    EXPECT_GE(TerrainMappingTestPeer::extractedPortalCount(*node), 1U);
+}
+
+// 净空 0.5 m 低于 h2+margin：任何形态都致命，无区域无洞口。
+TEST_F(TerrainMappingNodeTest, TunnelBelowH2IsLethalWithoutPortals) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundSupport(*node);
+    TerrainMappingTestPeer::configureObstacleExtraction(*node);
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+    TerrainMappingTestPeer::configureNavFeatures(*node, 0.50, 1U);
+    auto odom = makeOdom(0.0, 0.0);
+    odom.position_z = 0.30;
+    std::vector<TerrainPoint> filtered_points;
+
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makeTunnelWithCeilingCloud(0.50F)),
+        odom,
+        filtered_points));
+    TerrainMappingTestPeer::extractCoveredFeatures(*node);
+
+    const auto nav_h1 = TerrainMappingTestPeer::navCostAt(*node, 2.05, 0.05);
+    ASSERT_TRUE(nav_h1.has_value());
+    EXPECT_EQ(*nav_h1, 100);
+    TerrainMappingTestPeer::setForm(*node, RobotForm::kH2);
+    const auto nav_h2 = TerrainMappingTestPeer::navCostAt(*node, 2.05, 0.05);
+    ASSERT_TRUE(nav_h2.has_value());
+    EXPECT_EQ(*nav_h2, 100);
+    EXPECT_EQ(TerrainMappingTestPeer::extractedRegionCount(*node), 0U);
+    EXPECT_EQ(TerrainMappingTestPeer::extractedPortalCount(*node), 0U);
+}
+
+// 高净空（>= h1+margin）的小面积薄梁维持面积过滤，不出特征。
+TEST_F(TerrainMappingNodeTest, TallThinBeamWithoutFormSwitchIsDiscarded) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundSupport(*node);
+    TerrainMappingTestPeer::configureObstacleExtraction(*node);
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+    TerrainMappingTestPeer::configureNavFeatures(*node, 0.50, 1U);
+    auto odom = makeOdom(0.0, 0.0);
+    odom.position_z = 0.30;
+    std::vector<TerrainPoint> filtered_points;
+
+    // 净空 2.0 m 的薄梁：h1 就能过，面积不足按碎斑丢弃。
+    std::vector<TerrainPoint> points;
+    for (int y_index = -12; y_index <= 12; ++y_index) {
+
+        for (int x_index = -10; x_index <= 12; ++x_index) {
+
+            const float x = 0.05F + 0.10F * static_cast<float>(x_index);
+            const float y = 0.05F + 0.10F * static_cast<float>(y_index);
+            points.push_back({x, y, 0.0F});
+            const bool beam_top = std::abs(y) <= 0.45F &&
+                (std::abs(x - 1.05F) < 0.01F ||
+                    std::abs(x - 1.15F) < 0.01F);
+            if (beam_top) {
+
+                points.push_back({x, y, 2.00F});
+                points.push_back({x, y, 2.02F});
+            }
+        }
+    }
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node, makeCloud(points), odom, filtered_points));
+    TerrainMappingTestPeer::extractCoveredFeatures(*node);
+
+    EXPECT_EQ(TerrainMappingTestPeer::extractedRegionCount(*node), 0U);
+    EXPECT_EQ(TerrainMappingTestPeer::extractedPortalCount(*node), 0U);
+}
+
+// h2-only 薄门槛：面积不足但被迫切形态，豁免最小面积，出区域和洞口。
+TEST_F(TerrainMappingNodeTest, H2OnlyThinThresholdExemptedFromAreaFilter) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundSupport(*node);
+    TerrainMappingTestPeer::configureObstacleExtraction(*node);
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+    TerrainMappingTestPeer::configureNavFeatures(*node, 0.50, 1U);
+    auto odom = makeOdom(0.0, 0.0);
+    odom.position_z = 0.30;
+    std::vector<TerrainPoint> filtered_points;
+
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makeThinThresholdCloud()),
+        odom,
+        filtered_points));
+    TerrainMappingTestPeer::extractCoveredFeatures(*node);
+
+    ASSERT_EQ(TerrainMappingTestPeer::extractedRegionCount(*node), 1U);
+    EXPECT_GE(TerrainMappingTestPeer::extractedPortalCount(*node), 1U);
+    const auto regions = TerrainMappingTestPeer::extractedRegions(*node);
+    ASSERT_FALSE(regions.empty());
+    // h1 过不去 -> min_clearance 落在 [h2+margin, h1+margin)。
+    EXPECT_GE(regions[0].min_clearance, 0.89F);
+    EXPECT_LT(regions[0].min_clearance, 1.60F);
+
+    // 两种形态下的代价行为：h1 挡、h2 放。
+    const auto nav_h1 = TerrainMappingTestPeer::navCostAt(*node, 1.05, 0.05);
+    const auto nav_permissive =
+        TerrainMappingTestPeer::navCostPermissiveAt(*node, 1.05, 0.05);
+    ASSERT_TRUE(nav_h1.has_value());
+    ASSERT_TRUE(nav_permissive.has_value());
+    EXPECT_EQ(*nav_h1, 100);
+    EXPECT_EQ(*nav_permissive, 0);
+}
+
+// 毒化扩散：低洞致命格扩散到无顶部观测的邻近格，k=0 关闭。
+TEST_F(TerrainMappingNodeTest, LethalDilationPoisonsUnobservedCeilingGaps) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundSupport(*node);
+    TerrainMappingTestPeer::configureObstacleExtraction(*node);
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+    auto odom = makeOdom(0.0, 0.0);
+    odom.position_z = 0.30;
+    std::vector<TerrainPoint> filtered_points;
+
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makeTunnelWithCeilingCloud(0.50F)),
+        odom,
+        filtered_points));
+
+    // 洞口外的开放地面格（x=0.95）紧邻低洞致命格，被毒化。
+    const auto poisoned = TerrainMappingTestPeer::navCostAt(*node, 0.95, 0.05);
+    ASSERT_TRUE(poisoned.has_value());
+    EXPECT_EQ(*poisoned, 100);
+
+    // 关闭毒化后，同一格按开放地面放行。
+    TerrainMappingTestPeer::setLethalDilation(*node, 0U);
+    TerrainMappingTestPeer::updateLethalDilation(*node);
+    const auto unpoisoned =
+        TerrainMappingTestPeer::navCostAt(*node, 0.95, 0.05);
+    ASSERT_TRUE(unpoisoned.has_value());
+    EXPECT_EQ(*unpoisoned, 0);
+}
+
+// 特征消息字段：区域 min_clearance 与 robot_inside。
+TEST_F(TerrainMappingNodeTest, RegionReportsMinClearanceAndRobotInside) {
+
+    auto node = std::make_shared<TerrainMappingNode>();
+    TerrainMappingTestPeer::configureGroundSupport(*node);
+    TerrainMappingTestPeer::configureObstacleExtraction(*node);
+    TerrainMappingTestPeer::configureCoveredCandidates(*node);
+    TerrainMappingTestPeer::configureNavFeatures(*node, 0.50, 1U);
+    // odom 取 (2.0, 0.0)：若取 (2.05, 0.05)，栅格原点会让所有云点恰好
+    // 压在格边界上，浮点误差把点散射进相邻格，地图出现伪空洞。
+    auto odom = makeOdom(2.00, 0.00);
+    odom.position_z = 0.30;
+    std::vector<TerrainPoint> filtered_points;
+
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makeTunnelEntranceCloud()),
+        odom,
+        filtered_points));
+    TerrainMappingTestPeer::extractCoveredFeatures(*node);
+
+    ASSERT_EQ(TerrainMappingTestPeer::extractedRegionCount(*node), 1U);
+    auto regions = TerrainMappingTestPeer::extractedRegions(*node);
+    ASSERT_FALSE(regions.empty());
+    EXPECT_NEAR(regions[0].min_clearance, 2.0F, 0.05F);
+    EXPECT_TRUE(regions[0].robot_inside);
+
+    // 车在洞外时 robot_inside 为 false。
+    auto outside_odom = makeOdom(0.0, 0.0, 1200000000LL);
+    outside_odom.position_z = 0.30;
+    ASSERT_TRUE(TerrainMappingTestPeer::processCloud(
+        *node,
+        makeCloud(makeTunnelEntranceCloud(), 1200000000LL),
+        outside_odom,
+        filtered_points));
+    TerrainMappingTestPeer::extractCoveredFeatures(*node);
+    regions = TerrainMappingTestPeer::extractedRegions(*node);
+    ASSERT_FALSE(regions.empty());
+    EXPECT_FALSE(regions[0].robot_inside);
 }
 
 }  // namespace small_point_lio_map_tools

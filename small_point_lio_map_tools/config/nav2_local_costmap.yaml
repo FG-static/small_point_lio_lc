@@ -1,9 +1,17 @@
 # Local Nav2 costmap fragment for the rolling terrain raster.
 #
-# Subscribe to /terrain/nav_cost_map (geometry: slope, obstacles, low clearance)
-# and /terrain/covered_keepout (mission keepout for covered interiors).
-# Do not feed /terrain/covered_map or /terrain/clearance_map into StaticLayer:
-# those topics are debug encodings, not Nav2 costs.
+# Local costmap subscribes /terrain/nav_cost_map (current-form geometry:
+# slope, obstacles, low clearance) plus the covered-keepout filter.
+# Global costmap subscribes /terrain/nav_cost_map_permissive (h2, the most
+# permissive form) so routes go THROUGH portals; the actual crossing is
+# gated by the local costmap + portal transit flow. Do not attach the
+# keepout filter to the global costmap: it would hide portal routes from
+# the global planner.
+# Do not feed /terrain/covered_map or /terrain/clearance_map into
+# StaticLayer: those topics are debug encodings, not Nav2 costs.
+#
+# Planners consuming these costmaps must keep allow_unknown: false so that
+# unobserved interiors are never routed through.
 #
 # Include this file in a Nav2 bringup, or launch
 # small_point_lio_map_tools/launch/terrain_nav2_local.launch.py alongside
@@ -52,3 +60,34 @@ local_costmap:
         enabled: true
         filter_info_topic: "/terrain/covered_keepout_filter_info"
         transform_tolerance: 0.1
+
+# 全局 costmap 仍在 odom 系滚动（第一期不做 map 系栅格）。
+# 用 h2 最宽松视角保证「洞口可过」进规划；是否真的过由局部图 + 过洞流程裁决。
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      update_frequency: 2.0
+      publish_frequency: 1.0
+      global_frame: odom
+      robot_base_frame: base_link
+      rolling_window: true
+      width: 20.0
+      height: 20.0
+      resolution: 0.10
+      robot_radius: 0.25
+      track_unknown_space: true
+      always_send_full_costmap: true
+      plugins: ["terrain_layer", "inflation_layer"]
+      terrain_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        enabled: true
+        map_topic: /terrain/nav_cost_map_permissive
+        subscribe_to_updates: false
+        map_subscribe_transient_local: true
+        track_unknown_space: true
+        use_maximum: false
+        trinary_costmap: false
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.40

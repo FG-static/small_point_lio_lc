@@ -13,6 +13,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/TerrainCoveredRegion.msg"
   "msg/TerrainPortal.msg"
   "msg/TerrainFeatures.msg"
+  "msg/TerrainTransitStatus.msg"
   DEPENDENCIES
     geometry_msgs
     sensor_msgs

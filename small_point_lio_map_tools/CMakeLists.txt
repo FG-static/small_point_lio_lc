@@ -40,6 +40,23 @@ ament_target_dependencies(terrain_mapping_node
 )
 target_link_libraries(terrain_mapping_node Eigen3::Eigen)
 
+add_executable(portal_transit_node
+  src/portal_transit_node.cpp
+)
+
+target_include_directories(portal_transit_node
+  PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+
+ament_target_dependencies(portal_transit_node
+  rclcpp
+  nav_msgs
+  small_point_lio_interfaces
+  std_msgs
+)
+
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
 
@@ -63,10 +80,22 @@ if(BUILD_TESTING)
     )
     target_link_libraries(terrain_mapping_node_test Eigen3::Eigen)
   endif()
+
+  # 过洞状态机是纯逻辑头文件，测试无需链接节点源码。
+  ament_add_gtest(portal_transit_state_machine_test
+    test/portal_transit_state_machine_test.cpp
+  )
+  if(TARGET portal_transit_state_machine_test)
+    target_include_directories(portal_transit_state_machine_test
+      PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+  endif()
 endif()
 
 install(TARGETS
   terrain_mapping_node
+  portal_transit_node
   DESTINATION lib/${PROJECT_NAME}
 )
 

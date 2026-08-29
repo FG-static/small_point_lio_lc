@@ -221,22 +221,27 @@ roll/pitch，不能确定 yaw。
 
 路径规划和任务决策分成两条通道。
 
-`/terrain/nav_cost_map` 给 Nav2 `StaticLayer` 用：在可通行编码上把净空不足标成
-`100`。覆盖可通行的内部格子只保留坡度代价（平坦地面为 `0`）。不要把
+`/terrain/nav_cost_map` 给局部 costmap 的 `StaticLayer` 用：在可通行编码上把净空
+不足标成 `100`。覆盖可通行的内部格子只保留坡度代价（平坦地面为 `0`）。不要把
 `/terrain/covered_map` 或 `/terrain/clearance_map` 接到 costmap：`50` 是调试枚举，
 不是规划代价。
+
+`/terrain/nav_cost_map_permissive` 是同一编码按 h2（最宽松形态）视角的版本。全局
+costmap 的 `StaticLayer` 订阅它，保证全局路线会穿过洞口；当前形态下能不能真的过，
+由局部 costmap（当前形态视角）+ 过洞流程裁决。
 
 `/terrain/covered_keepout` 把覆盖可通行格子（外加可选的一圈膨胀）标成 `100`，供
 Nav2 `KeepoutFilter` 在巡逻时禁止进洞。任务需要进入覆盖区域时，把
 `covered_keepout_enable` 设为 `false`。`/terrain/features`
 （`small_point_lio_interfaces/TerrainFeatures`）给出当前栅格坐标系（现在是
-`odom`）下的覆盖区域和洞口位姿。洞口 `+x` 从开放地面指向覆盖内部。滚动窗里的 id
+`odom`）下的覆盖区域（含 `min_clearance` 和 `robot_inside`）和洞口位姿。洞口 `+x`
+从开放地面指向覆盖内部；对称薄门槛会按开放侧每个方向各出一个洞口。滚动窗里的 id
 是短生命周期最近邻跟踪。
 
 这些栅格留在 `odom`。不要把它们按瓦片贴进 `map`；后续的 map 系 rasterizer 应
 重发布带稳定 id 的位姿。
 
-最小局部 costmap 配置在
+最小 costmap 配置（局部 + 全局 + keepout filter info）在
 `small_point_lio_map_tools/config/nav2_local_costmap.yaml`。前端发布
 `odom -> base_link` 后可运行：
 
@@ -250,6 +255,33 @@ ros2 launch small_point_lio_map_tools terrain_nav2_local.launch.py
 用地形节点的 `covered_keepout_enable`，或关掉 costmap 上的
 `covered_keepout_filter`，即可切换是否禁入覆盖区。
 
+### 双形态（h1/h2）与过洞流程
+
+机器人有两种形态：`h1`（高，默认行进形态）和 `h2`（低，过洞形态）。净空落在
+`[h2 + clearance_margin, h1 + clearance_margin)` 的洞在 h1 视角是致命障碍、h2 视角
+可通行；低于 `h2 + clearance_margin` 则任何形态都不放行。障碍证据按两个高度带累计：
+`(min_obstacle_height, h2]` 和 `(h2, h1]`，只有高带命中说明 h2 形态可以从下方通过。
+
+- `/robot_form`（`std_msgs/UInt8`，`1 = h1`，`2 = h2`，reliable + transient_local）
+  是当前形态的唯一状态源。适配节点（本项目外）在下位机确认切换完成后发布它。
+  形态切换会立即重算并重发随形态变化的地图。
+- 洞口特征从 h2（最宽松）视角提取，所以 h1 形态下 h2-only 洞口依然可见，任务层
+  可以在到达前规划形态切换。
+- `min_clearance` 为 h2-only 的区域豁免最小面积过滤（宽度仍须达到车宽）：被迫切
+  形态的薄门槛必须保持可见；h1 就能过的高净空薄梁仍按碎斑丢弃。
+
+`portal_transit_node` 运行过洞状态机并在 `/terrain/transit_status`
+（`small_point_lio_interfaces/TerrainTransitStatus`）广播：
+`APPROACHING -> WAITING_FORM_SWITCH（当前形态过不去）-> FORM_READY -> TRANSITING ->
+PASSED`；近距复核后净空跌破 `h2 + clearance_margin` 时广播 `BLOCKED_FATAL`，由任务层
+重规划。节点只发布语义事件并在过洞窗口内临时切换 `covered_keepout_enable`，不与
+下位机直接通信；外部适配节点把这些事件翻译成执行机构指令，并把确认后的形态发回
+`/robot_form`。
+
+低洞还会毒化观测缝隙：紧邻「净空 <= h2 + margin」覆盖格、自身又没有顶部观测的格子
+按致命处理（`covered_lethal_dilation_cells`，默认 `1`，`0` 关闭），防止部分观测的
+低矮结构被当成自由空间。
+
 ### 覆盖结构候选与净空图
 
 地形节点还会发布 `/terrain/clearance_map` 和 `/terrain/covered_map`。每个已有可靠
@@ -257,8 +289,8 @@ ros2 launch small_point_lio_map_tools terrain_nav2_local.launch.py
 `ceiling_min_points` 的稳定占用层。顶部层的最低点 `min_z` 作为顶部结构的下边界，
 用于计算 `ceiling_z` 和相对局部地面的 `clearance`，这样顶部层有一定厚度时不会
 高估可用空间；`center_z` 仍保留为层的统计中心，用于层合并和其他地形估计。当净空
-大于 `robot_collision_height + clearance_margin` 且格内没有确认障碍时，该格成为覆盖
-可通行候选。
+大于该形态碰撞高度加 `clearance_margin` 且格内没有该形态的确认障碍时，该格成为该
+形态下的覆盖可通行候选。
 
 `/terrain/covered_map` 是调试编码：`-1` 表示无可靠地面，`0` 表示未检测到稳定顶部，
 `50` 表示覆盖可通行候选，`100` 表示确认障碍或净空不足。`/terrain/clearance_map`

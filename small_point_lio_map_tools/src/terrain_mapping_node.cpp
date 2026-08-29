@@ -69,6 +69,10 @@ TerrainMappingNode::TerrainMappingNode()
     nav_cost_map_publisher_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
         "/terrain/nav_cost_map",
         rclcpp::QoS(1).reliable().transient_local());
+    nav_cost_permissive_map_publisher_ =
+        create_publisher<nav_msgs::msg::OccupancyGrid>(
+            "/terrain/nav_cost_map_permissive",
+            rclcpp::QoS(1).reliable().transient_local());
     covered_keepout_publisher_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
         "/terrain/covered_keepout",
         rclcpp::QoS(1).reliable().transient_local());
@@ -80,6 +84,13 @@ TerrainMappingNode::TerrainMappingNode()
         create_publisher<visualization_msgs::msg::MarkerArray>(
             "/terrain/feature_markers",
             10);
+
+    // 形态标志由外部（适配节点/行为树/手动）发布；latched 保证晚加入者
+    // 拿到当前形态。切换后立即重发随形态变化的代价图。
+    form_sub_ = create_subscription<std_msgs::msg::UInt8>(
+        "/robot_form",
+        rclcpp::QoS(1).reliable().transient_local(),
+        std::bind(&TerrainMappingNode::onForm, this, std::placeholders::_1));
 
     RCLCPP_INFO(
         get_logger(),
@@ -125,7 +136,7 @@ TerrainMappingNode::TerrainMappingNode()
         "Obstacle extraction: height=(%.2f, %.2f] min_points=%zu "
         "ground_radius=%.2f hold=%.2fs",
         min_obstacle_height_,
-        robot_collision_height_,
+        robot_height_h1_,
         min_obstacle_points_,
         obstacle_ground_search_radius_,
         obstacle_hold_time_sec_);
@@ -136,10 +147,20 @@ TerrainMappingNode::TerrainMappingNode()
         lethal_slope_deg_);
     RCLCPP_INFO(
         get_logger(),
-        "Covered candidates: ceiling_min_points=%zu required_clearance=%.2f m "
-        "visualization_max=%.2f m",
+        "Robot forms: h1=%.2f m h2=%.2f m active=%s clearance_margin=%.2f "
+        "lethal_dilation=%zu",
+        robot_height_h1_,
+        robot_height_h2_,
+        robot_form_ == RobotForm::kH2 ? "h2" : "h1",
+        clearance_margin_,
+        covered_lethal_dilation_cells_);
+    RCLCPP_INFO(
+        get_logger(),
+        "Covered candidates: ceiling_min_points=%zu h2_clearance=%.2f m "
+        "h1_clearance=%.2f m visualization_max=%.2f m",
         ceiling_min_points_,
-        robot_collision_height_ + clearance_margin_,
+        robot_height_h2_ + clearance_margin_,
+        robot_height_h1_ + clearance_margin_,
         clearance_visualization_max_height_);
     RCLCPP_INFO(
         get_logger(),
@@ -258,9 +279,18 @@ void TerrainMappingNode::loadParams() {
     min_obstacle_height_ = declare_parameter<double>(
         "min_obstacle_height",
         min_obstacle_height_);
-    robot_collision_height_ = declare_parameter<double>(
-        "robot_collision_height",
-        robot_collision_height_);
+    robot_height_h1_ = declare_parameter<double>(
+        "robot_height_h1",
+        robot_height_h1_);
+    robot_height_h2_ = declare_parameter<double>(
+        "robot_height_h2",
+        robot_height_h2_);
+    const auto robot_form_initial = declare_parameter<std::int64_t>(
+        "robot_form_initial",
+        robot_form_ == RobotForm::kH2 ? 2 : 1);
+    const auto lethal_dilation_cells = declare_parameter<std::int64_t>(
+        "covered_lethal_dilation_cells",
+        static_cast<std::int64_t>(covered_lethal_dilation_cells_));
     obstacle_ground_search_radius_ = declare_parameter<double>(
         "obstacle_ground_search_radius",
         obstacle_ground_search_radius_);
@@ -339,6 +369,9 @@ void TerrainMappingNode::loadParams() {
     publish_nav_cost_map_ = declare_parameter<bool>(
         "publish_nav_cost_map",
         publish_nav_cost_map_);
+    publish_nav_cost_permissive_map_ = declare_parameter<bool>(
+        "publish_nav_cost_permissive_map",
+        publish_nav_cost_permissive_map_);
     publish_covered_keepout_ = declare_parameter<bool>(
         "publish_covered_keepout",
         publish_covered_keepout_);
@@ -497,14 +530,38 @@ void TerrainMappingNode::loadParams() {
             "min_obstacle_height must not be negative; using 0.08 m");
         min_obstacle_height_ = 0.08;
     }
-    if (!std::isfinite(robot_collision_height_) ||
-        robot_collision_height_ <= min_obstacle_height_) {
+    if (!std::isfinite(robot_height_h1_) ||
+        robot_height_h1_ <= min_obstacle_height_) {
         RCLCPP_WARN(
             get_logger(),
-            "robot_collision_height must exceed min_obstacle_height; "
+            "robot_height_h1 must exceed min_obstacle_height; "
             "using min_obstacle_height + 1.00 m");
-        robot_collision_height_ = min_obstacle_height_ + 1.00;
+        robot_height_h1_ = min_obstacle_height_ + 1.00;
     }
+    // h2 必须落在 (min_obstacle_height, h1] 内；越界时收敛到合法区间。
+    if (!std::isfinite(robot_height_h2_) ||
+        robot_height_h2_ <= min_obstacle_height_ ||
+        robot_height_h2_ > robot_height_h1_) {
+        RCLCPP_WARN(
+            get_logger(),
+            "robot_height_h2 must be in (min_obstacle_height, "
+            "robot_height_h1]; clamping");
+        robot_height_h2_ = std::clamp(
+            robot_height_h2_,
+            min_obstacle_height_ + 0.01,
+            robot_height_h1_);
+    }
+    if (robot_form_initial != 1 && robot_form_initial != 2) {
+        RCLCPP_WARN(
+            get_logger(),
+            "robot_form_initial must be 1 (h1) or 2 (h2); using 1");
+    }
+    robot_form_ = robot_form_initial == 2
+        ? RobotForm::kH2
+        : RobotForm::kH1;
+    covered_lethal_dilation_cells_ = lethal_dilation_cells >= 0
+        ? static_cast<std::size_t>(lethal_dilation_cells)
+        : 0U;
     if (!std::isfinite(obstacle_ground_search_radius_) ||
         obstacle_ground_search_radius_ < 0.0) {
         RCLCPP_WARN(
@@ -826,6 +883,8 @@ bool TerrainMappingNode::processSynchronizedCloud(
     filtered_points.reserve(std::min(input_point_count, std::size_t(100000U)));
 
     std::lock_guard<std::mutex> lock(terrain_mutex_);
+    last_robot_x_ = matched_odom.position_x;
+    last_robot_y_ = matched_odom.position_y;
     if (!terrain_grid_initialized_) {
 
         initializeTerrainGridLocked(
@@ -952,6 +1011,7 @@ bool TerrainMappingNode::processSynchronizedCloud(
         if (update_due) {
             expireObstacleEvidenceLocked(matched_odom.stamp_ns);
             updateCeilingCandidatesLocked();
+            updateLethalDilationLocked();
         }
     } catch (const std::exception & error) {
 
@@ -1985,10 +2045,12 @@ bool TerrainMappingNode::computeRelativeGroundHeightLocked(
  * @brief 更新障碍物证据
  * @param point 障碍物点
  * @param stamp_ns 时间戳
- * @note 一个点要称为障碍物，需要满足：
+ * @note 一个点要成为障碍物，需要满足：
  * - 相对地面高度大于最小地面高度
- * - 相对地面高度小于等于最大车体碰撞高度
+ * - 相对地面高度小于等于 h1 形态最大车体碰撞高度
  * - 能够找到附近的有效地面模型
+ * 高度按形态分带累计：低带 (min_obstacle_height, h2]，高带 (h2, h1]。
+ * 低带命中说明 h2 形态也会撞上；只有高带命中说明 h2 可从下方通过。
  */
 void TerrainMappingNode::updateObstacleEvidenceLocked(
     const TerrainPoint &point,
@@ -1998,7 +2060,7 @@ void TerrainMappingNode::updateObstacleEvidenceLocked(
     float relative_height = 0.0F;
     if (!computeRelativeGroundHeightLocked(point, relative_height) ||
         relative_height <= min_obstacle_height_ ||
-        relative_height > robot_collision_height_)
+        relative_height > robot_height_h1_)
         return;
 
     std::size_t cell_index = 0U;
@@ -2011,17 +2073,21 @@ void TerrainMappingNode::updateObstacleEvidenceLocked(
     const bool expired = !invalid_stamp &&
         stamp_ns - cell.obstacle_update_stamp_ns > obstacle_hold_time_ns_;
     if (invalid_stamp || expired) {
-        cell.obstacle_valid = false;
-        cell.obstacle_point_count = 0U;
+        cell.obstacle_low_count = 0U;
+        cell.obstacle_high_count = 0U;
         cell.obstacle_max_height =
             std::numeric_limits<float>::quiet_NaN();
         cell.obstacle_max_z = std::numeric_limits<float>::quiet_NaN();
     }
 
     // 障碍物点计数，防止溢出
-    if (cell.obstacle_point_count <
-        std::numeric_limits<std::uint32_t>::max())
-        ++ cell.obstacle_point_count;
+    if (relative_height <= robot_height_h2_) {
+        if (cell.obstacle_low_count < std::numeric_limits<std::uint32_t>::max())
+            ++cell.obstacle_low_count;
+    } else {
+        if (cell.obstacle_high_count < std::numeric_limits<std::uint32_t>::max())
+            ++cell.obstacle_high_count;
+    }
     // 更新障碍物最大高度
     if (!std::isfinite(cell.obstacle_max_height) ||
         relative_height > cell.obstacle_max_height) {
@@ -2029,7 +2095,6 @@ void TerrainMappingNode::updateObstacleEvidenceLocked(
         cell.obstacle_max_z = point.z;
     }
     cell.obstacle_update_stamp_ns = stamp_ns;
-    cell.obstacle_valid = cell.obstacle_point_count >= min_obstacle_points_;
 }
 
 /**
@@ -2052,8 +2117,8 @@ void TerrainMappingNode::expireObstacleEvidenceLocked(
         if (!invalid_stamp && !expired)
             continue;
 
-        cell.obstacle_valid = false;
-        cell.obstacle_point_count = 0U;
+        cell.obstacle_low_count = 0U;
+        cell.obstacle_high_count = 0U;
         cell.obstacle_max_height =
             std::numeric_limits<float>::quiet_NaN();
         cell.obstacle_max_z = std::numeric_limits<float>::quiet_NaN();
@@ -2068,7 +2133,6 @@ void TerrainMappingNode::updateCeilingCandidate(TerrainCell &cell) const {
     cell.ceiling_valid = false;
     cell.ceiling_z = nan;
     cell.clearance = nan;
-    cell.covered_traversable = false;
 
     if (!cell.ground_valid || !std::isfinite(cell.ground_z) ||
         !std::isfinite(cell.ground_normal_z))
@@ -2116,10 +2180,6 @@ void TerrainMappingNode::updateCeilingCandidate(TerrainCell &cell) const {
     cell.ceiling_valid = true;
     cell.ceiling_z = nearest_z;
     cell.clearance = nearest_height;
-    constexpr double kClearanceEpsilon = 1e-6;
-    cell.covered_traversable = !cell.obstacle_valid &&
-        static_cast<double>(nearest_height) >
-            robot_collision_height_ + clearance_margin_ + kClearanceEpsilon;
 }
 
 void TerrainMappingNode::updateCeilingCandidatesLocked() {
@@ -2128,12 +2188,43 @@ void TerrainMappingNode::updateCeilingCandidatesLocked() {
         updateCeilingCandidate(cell);
 }
 
-// 将单格的地面、坡度和障碍结果合成为 OccupancyGrid 代价。
-std::int8_t TerrainMappingNode::computeTraversabilityCost(
-    const TerrainCell &cell
+double TerrainMappingNode::formCollisionHeight(const RobotForm form) const {
+
+    return form == RobotForm::kH2 ? robot_height_h2_ : robot_height_h1_;
+}
+
+// 低带命中对两种形态都致命；高带命中只有高形态会撞上。
+bool TerrainMappingNode::obstacleValidForForm(
+    const TerrainCell &cell,
+    const RobotForm form
 ) const {
 
-    if (cell.obstacle_valid)
+    const std::uint32_t count = form == RobotForm::kH2
+        ? cell.obstacle_low_count
+        : cell.obstacle_low_count + cell.obstacle_high_count;
+    return count >= min_obstacle_points_;
+}
+
+bool TerrainMappingNode::coveredTraversableForForm(
+    const TerrainCell &cell,
+    const RobotForm form
+) const {
+
+    constexpr double kClearanceEpsilon = 1e-6;
+    return cell.ceiling_valid && std::isfinite(cell.clearance) &&
+        !obstacleValidForForm(cell, form) &&
+        static_cast<double>(cell.clearance) >
+            formCollisionHeight(form) + clearance_margin_ + kClearanceEpsilon;
+}
+
+// 将单格的地面、坡度和障碍结果合成为 OccupancyGrid 代价。
+// 障碍与净空判定按给定形态取碰撞高度。
+std::int8_t TerrainMappingNode::computeTraversabilityCost(
+    const TerrainCell &cell,
+    const RobotForm form
+) const {
+
+    if (obstacleValidForForm(cell, form))
         return 100;
     if (!cell.ground_valid || !std::isfinite(cell.slope_deg))
         return -1;
@@ -2159,7 +2250,7 @@ std::int8_t TerrainMappingNode::computeClearanceMapValue(
     const TerrainCell &cell
 ) const {
 
-    if (cell.obstacle_valid)
+    if (obstacleValidForForm(cell, robot_form_))
         return 100;
     if (!cell.ground_valid || !cell.ceiling_valid ||
         !std::isfinite(cell.clearance))
@@ -2174,12 +2265,15 @@ std::int8_t TerrainMappingNode::computeClearanceMapValue(
         std::lround((1.0 - normalized_clearance) * 100.0));
 }
 
-// 调试编码：-1 unknown、0 未见稳定顶部、50 覆盖可通行候选、100 不可通行。
+// 调试编码（h2 最宽松视角）：-1 unknown、0 未见稳定顶部、50 覆盖可通行
+// 候选、100 不可通行。区域和洞口特征与该视角一致。
 std::int8_t TerrainMappingNode::computeCoveredMapValue(
     const TerrainCell &cell
 ) const {
 
-    if (cell.obstacle_valid)
+    if (cell.lethal_poisoned)
+        return 100;
+    if (obstacleValidForForm(cell, RobotForm::kH2))
         return 100;
     if (!cell.ground_valid)
         return -1;
@@ -2189,21 +2283,99 @@ std::int8_t TerrainMappingNode::computeCoveredMapValue(
         return -1;
     constexpr double kClearanceEpsilon = 1e-6;
     if (static_cast<double>(cell.clearance) <=
-        robot_collision_height_ + clearance_margin_ + kClearanceEpsilon)
+        robot_height_h2_ + clearance_margin_ + kClearanceEpsilon)
         return 100;
     return 50;
 }
 
+// 规划用代价：坡度/障碍 + 净空。当前形态视角供局部规划，h2 最宽松视角
+// 供全局规划（保证机器人会走向洞口，由形态切换完成实际通过）。
 std::int8_t TerrainMappingNode::computeNavCost(
     const TerrainCell &cell
 ) const {
 
-    const std::int8_t cost = computeTraversabilityCost(cell);
+    return computeNavCost(cell, robot_form_);
+}
+
+std::int8_t TerrainMappingNode::computeNavCostPermissive(
+    const TerrainCell &cell
+) const {
+
+    return computeNavCost(cell, RobotForm::kH2);
+}
+
+std::int8_t TerrainMappingNode::computeNavCost(
+    const TerrainCell &cell,
+    const RobotForm form
+) const {
+
+    if (cell.lethal_poisoned)
+        return 100;
+    const std::int8_t cost = computeTraversabilityCost(cell, form);
     if (cost < 0 || cost == 100)
         return cost;
-    if (cell.ceiling_valid && !cell.covered_traversable)
+    if (cell.ceiling_valid && !coveredTraversableForForm(cell, form))
         return 100;
     return cost;
+}
+
+// 把「净空不足（h2 也过不去）」的覆盖格向没有顶部观测的格扩散。
+// 顶部结构在平面上连续，观测缝隙大概率在同一个低顶之下；未证伪的自由
+// 空间按致命处理，避免规划器把观测不清的低洞当平地。高隧洞的扩散源是
+// 可通行格而不是致命格，不受影响。
+void TerrainMappingNode::updateLethalDilationLocked() {
+
+    if (terrain_grid_.empty())
+        return;
+    if (covered_lethal_dilation_cells_ == 0U) {
+
+        for (auto &cell : terrain_grid_)
+            cell.lethal_poisoned = false;
+        return;
+    }
+
+    constexpr int kDx8[8] = {1, 1, 0, -1, -1, -1, 0, 1};
+    constexpr int kDy8[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+    constexpr double kClearanceEpsilon = 1e-6;
+
+    // 毒化源：观测到稳定顶部、但最宽松形态也过不去的覆盖格。
+    // 普通障碍格（墙体等）不作为源，正常贴墙自由空间不该被吃掉。
+    std::vector<char> reach(terrain_grid_.size(), 0);
+    for (std::size_t index = 0U; index < terrain_grid_.size(); ++index) {
+
+        const auto &cell = terrain_grid_[index];
+        reach[index] = cell.ceiling_valid && std::isfinite(cell.clearance) &&
+            static_cast<double>(cell.clearance) <=
+                robot_height_h2_ + clearance_margin_ + kClearanceEpsilon;
+    }
+
+    for (std::size_t step = 0U;
+         step < covered_lethal_dilation_cells_;
+         ++step) {
+
+        const auto previous = reach;
+        for (std::size_t index = 0U; index < previous.size(); ++index) {
+
+            if (!previous[index])
+                continue;
+            for (int neighbor = 0; neighbor < 8; ++neighbor) {
+
+                std::size_t next_index = 0U;
+                if (!offsetIndexLocked(
+                        index,
+                        kDx8[neighbor],
+                        kDy8[neighbor],
+                        next_index))
+                    continue;
+                reach[next_index] = 1;
+            }
+        }
+    }
+
+    // 只有本身没有顶部观测的格被毒化；有顶格由各自的净空规则裁决。
+    for (std::size_t index = 0U; index < terrain_grid_.size(); ++index)
+        terrain_grid_[index].lethal_poisoned =
+            reach[index] != 0 && !terrain_grid_[index].ceiling_valid;
 }
 
 bool TerrainMappingNode::indexToGridLocked(
@@ -2261,9 +2433,12 @@ void TerrainMappingNode::cellCenterLocked(
         (static_cast<double>(grid_y) + 0.5) * resolution_;
 }
 
+// 开放地面按 h2 最宽松视角判定：特征提取（洞口交界）不随当前形态变化，
+// 否则 h1 形态下会丢失 h2-only 洞口，过洞监视节点无从感知。
 bool TerrainMappingNode::isOpenGroundCell(const TerrainCell &cell) const {
 
-    return cell.ground_valid && !cell.ceiling_valid && !cell.obstacle_valid;
+    return cell.ground_valid && !cell.ceiling_valid &&
+        !cell.lethal_poisoned && !obstacleValidForForm(cell, RobotForm::kH2);
 }
 
 /**
@@ -2340,7 +2515,7 @@ void TerrainMappingNode::updateCoveredFeaturesLocked() {
     for (std::size_t seed = 0U; seed < terrain_grid_.size(); ++ seed) {
 
         if (region_labels[seed] != -1 ||
-            !terrain_grid_[seed].covered_traversable)
+            !coveredTraversableForForm(terrain_grid_[seed], RobotForm::kH2))
             continue;
 
         // BFS 遍历连通区域，计算连通块，若面积足够大则记录
@@ -2363,19 +2538,39 @@ void TerrainMappingNode::updateCoveredFeaturesLocked() {
                         next_index))
                     continue;
                 if (region_labels[next_index] != -1 ||
-                    !terrain_grid_[next_index].covered_traversable)
+                    !coveredTraversableForForm(
+                        terrain_grid_[next_index],
+                        RobotForm::kH2))
                     continue;
                 region_labels[next_index] =
                     static_cast<int>(region_cells.size());
                 pending.push(next_index);
             }
         }
-        // 若连通块面积不足，则标记为无效
+        // 若连通块面积不足，则标记为无效；但 h1 也过不去的连通域是被迫
+        // 切换形态的点位（薄门槛、窄洞），必须保留可见，豁免最小面积。
         if (component.size() < min_region_cells) {
 
-            for (const auto cell_index : component)
-                region_labels[cell_index] = -2;
-            continue;
+            double component_min_clearance =
+                std::numeric_limits<double>::infinity();
+            for (const auto cell_index : component) {
+
+                if (std::isfinite(terrain_grid_[cell_index].clearance))
+                    component_min_clearance = std::min(
+                        component_min_clearance,
+                        static_cast<double>(
+                            terrain_grid_[cell_index].clearance));
+            }
+            const bool h1_blocked =
+                std::isfinite(component_min_clearance) &&
+                component_min_clearance <
+                    robot_height_h1_ + clearance_margin_;
+            if (!h1_blocked) {
+
+                for (const auto cell_index : component)
+                    region_labels[cell_index] = -2;
+                continue;
+            }
         }
         region_cells.push_back(std::move(component));
     }
@@ -2386,6 +2581,7 @@ void TerrainMappingNode::updateCoveredFeaturesLocked() {
         double y{0.0};
         double z{0.0};
         double area{0.0};
+        float min_clearance{std::numeric_limits<float>::infinity()};
     };
     struct PendingPortal {
         std::size_t region_index{0U};
@@ -2421,12 +2617,18 @@ void TerrainMappingNode::updateCoveredFeaturesLocked() {
                     terrain_grid_[cell_index].ground_z);
                 ++ z_count;
             }
+            if (std::isfinite(terrain_grid_[cell_index].clearance))
+                region.min_clearance = std::min(
+                    region.min_clearance,
+                    terrain_grid_[cell_index].clearance);
         }
         const auto count = static_cast<double>(cells.size());
         region.x /= count;
         region.y /= count;
         region.z = z_count > 0U ? z_sum / static_cast<double>(z_count) : 0.0;
         region.area = count * resolution_ * resolution_;
+        if (!std::isfinite(region.min_clearance))
+            region.min_clearance = 0.0F;
         pending_regions.push_back(std::move(region));
     }
 
@@ -2498,28 +2700,77 @@ void TerrainMappingNode::updateCoveredFeaturesLocked() {
                 }
             }
 
-            // 3) 计算 portal 位姿：质心 + 从露天侧指向区域内部的 yaw。
-            PendingPortal portal;
-            portal.region_index = region_index;
-            portal.cells = cluster;
+            // 以给定 cells 和 yaw 生成 portal：质心、垂直于 yaw 的开口
+            // 宽度、置信度；宽度不足车宽时丢弃。
+            const auto emit_portal = [&](
+                const std::vector<std::size_t> &emit_cells,
+                const double yaw
+            ) {
+                if (emit_cells.empty())
+                    return;
+                PendingPortal portal;
+                portal.region_index = region_index;
+                portal.cells = emit_cells;
+                double x_sum = 0.0;
+                double y_sum = 0.0;
+                double z_sum = 0.0;
+                std::size_t z_count = 0U;
+                for (const auto cell_index : emit_cells) {
+
+                    double x = 0.0;
+                    double y = 0.0;
+                    cellCenterLocked(cell_index, x, y);
+                    x_sum += x;
+                    y_sum += y;
+                    if (terrain_grid_[cell_index].ground_valid &&
+                        std::isfinite(terrain_grid_[cell_index].ground_z)) {
+
+                        z_sum += static_cast<double>(
+                            terrain_grid_[cell_index].ground_z);
+                        ++ z_count;
+                    }
+                }
+                const auto count = static_cast<double>(emit_cells.size());
+                portal.x = x_sum / count;
+                portal.y = y_sum / count;
+                portal.z = z_count > 0U
+                    ? z_sum / static_cast<double>(z_count)
+                    : region.z;
+                portal.yaw = yaw;
+                // 在垂直于 yaw 的方向上投影 cells，得 portal 开口宽度。
+                const double perp_x = -std::sin(yaw);
+                const double perp_y = std::cos(yaw);
+                double min_proj = std::numeric_limits<double>::infinity();
+                double max_proj = -std::numeric_limits<double>::infinity();
+                for (const auto cell_index : emit_cells) {
+
+                    double x = 0.0;
+                    double y = 0.0;
+                    cellCenterLocked(cell_index, x, y);
+                    const double proj = (x - portal.x) * perp_x +
+                        (y - portal.y) * perp_y;
+                    min_proj = std::min(min_proj, proj);
+                    max_proj = std::max(max_proj, proj);
+                }
+                portal.width = max_proj - min_proj + resolution_;
+                // 过滤窄于 robot footprint 的入口；confidence 随开口宽度增大。
+                if (portal.width + 1e-6 < robot_footprint_width_)
+                    return;
+                portal.confidence = static_cast<float>(std::clamp(
+                    portal.width / (robot_footprint_width_ + 2.0 * resolution_),
+                    0.0,
+                    1.0));
+                pending_portals.push_back(std::move(portal));
+            };
+
+            // 3) 计算 portal 位姿：从露天侧指向区域内部的净航向。
             double heading_x = 0.0;
             double heading_y = 0.0;
-            double z_sum = 0.0;
-            std::size_t z_count = 0U;
             for (const auto cell_index : cluster) {
 
                 double x = 0.0;
                 double y = 0.0;
                 cellCenterLocked(cell_index, x, y);
-                portal.x += x;
-                portal.y += y;
-                if (terrain_grid_[cell_index].ground_valid &&
-                    std::isfinite(terrain_grid_[cell_index].ground_z)) {
-
-                    z_sum += static_cast<double>(
-                        terrain_grid_[cell_index].ground_z);
-                    ++ z_count;
-                }
                 // 对每个邻接露天格累加 (portal格 - 露天格)，平均后得进入方向。
                 for (int neighbor = 0; neighbor < 4; ++neighbor) {
 
@@ -2539,48 +2790,73 @@ void TerrainMappingNode::updateCoveredFeaturesLocked() {
                     heading_y += y - open_y;
                 }
             }
-            const auto count = static_cast<double>(cluster.size());
-            portal.x /= count;
-            portal.y /= count;
-            portal.z = z_count > 0U
-                ? z_sum / static_cast<double>(z_count)
-                : region.z;
-            // 边界格没有露天邻居时，退化为 region 质心指向 portal 质心。
-            if (heading_x == 0.0 && heading_y == 0.0) {
-
-                heading_x = region.x - portal.x;
-                heading_y = region.y - portal.y;
-            }
             const double heading_norm = std::hypot(heading_x, heading_y);
-            if (heading_norm < 1e-6)
+            if (heading_norm >= 1e-6) {
+
+                emit_portal(
+                    cluster,
+                    std::atan2(heading_y, heading_x));
                 continue;
-            portal.yaw = std::atan2(heading_y, heading_x);
-
-            // 4) 在垂直于 yaw 的方向上投影 cluster，得 portal 开口宽度。
-            const double perp_x = -std::sin(portal.yaw);
-            const double perp_y = std::cos(portal.yaw);
-            double min_proj = std::numeric_limits<double>::infinity();
-            double max_proj = -std::numeric_limits<double>::infinity();
-            for (const auto cell_index : cluster) {
-
-                double x = 0.0;
-                double y = 0.0;
-                cellCenterLocked(cell_index, x, y);
-                const double proj = (x - portal.x) * perp_x +
-                    (y - portal.y) * perp_y;
-                min_proj = std::min(min_proj, proj);
-                max_proj = std::max(max_proj, proj);
             }
-            portal.width = max_proj - min_proj + resolution_;
 
-            // 5) 过滤窄于 robot footprint 的入口；confidence 随开口宽度增大。
-            if (portal.width + 1e-6 < robot_footprint_width_)
-                continue;
-            portal.confidence = static_cast<float>(std::clamp(
-                portal.width / (robot_footprint_width_ + 2.0 * resolution_),
-                0.0,
-                1.0));
-            pending_portals.push_back(std::move(portal));
+            // 对称薄条（门槛）：两侧都是露天，净航向抵消。按「露天侧在
+            // -d」向四个方向拆分，每个方向的连通子簇出独立 portal，
+            // +x 仍保持指向覆盖内部的语义。
+            constexpr int kPortalDirs[4][2] = {
+                {1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (const auto &dir : kPortalDirs) {
+
+                std::vector<char> in_set(terrain_grid_.size(), 0);
+                // 筛选进洞方向的反方向非露天的 cluster
+                for (const auto cell_index : cluster) {
+
+                    std::size_t open_index = 0U;
+                    if (!offsetIndexLocked(
+                            cell_index,
+                            -dir[0],
+                            -dir[1],
+                            open_index))
+                        continue;
+                    if (!isOpenGroundCell(terrain_grid_[open_index]))
+                        continue;
+                    in_set[cell_index] = 1;
+                }
+                // BFS 把整个 Portal（薄门槛下） 拆成几个联通子 cluster
+                for (const auto seed : cluster) {
+
+                    if (!in_set[seed])
+                        continue;
+                    std::vector<std::size_t> subcluster;
+                    std::queue<std::size_t> pending;
+                    in_set[seed] = 0;
+                    pending.push(seed);
+                    while (!pending.empty()) {
+
+                        const std::size_t current = pending.front();
+                        pending.pop();
+                        subcluster.push_back(current);
+                        for (int neighbor = 0; neighbor < 8; ++neighbor) {
+
+                            std::size_t next_index = 0U;
+                            if (!offsetIndexLocked(
+                                    current,
+                                    kDx8[neighbor],
+                                    kDy8[neighbor],
+                                    next_index))
+                                continue;
+                            if (!in_set[next_index])
+                                continue;
+                            in_set[next_index] = 0;
+                            pending.push(next_index);
+                        }
+                    }
+                    emit_portal(
+                        subcluster,
+                        std::atan2(
+                            static_cast<double>(dir[1]),
+                            static_cast<double>(dir[0])));
+                }
+            }
         }
     }
 
@@ -2594,15 +2870,46 @@ void TerrainMappingNode::updateCoveredFeaturesLocked() {
     extracted_portals_.reserve(pending_portals.size());
 
     // 为每个待处理区域分配一个特征 ID。
+    // 车体自体过滤会清空脚下及邻域格子，robot_inside 改查车体周边
+    // （过滤半径 + 一格余量）内是否有本区域的覆盖格。
+    const int robot_search_cells = static_cast<int>(std::ceil(
+        (self_filter_radius_ + resolution_) / resolution_));
+    std::size_t robot_cell = 0U;
+    const bool robot_on_grid =
+        worldToGridLocked(last_robot_x_, last_robot_y_, robot_cell);
+
     std::vector<std::uint32_t> region_ids(pending_regions.size(), 0U);
-    for (std::size_t index = 0U; index < pending_regions.size(); ++ index) {
+    for (std::size_t index = 0U; index < pending_regions.size(); ++index) {
 
         ExtractedCoveredRegion region;
         region.x = pending_regions[index].x;
         region.y = pending_regions[index].y;
         region.z = pending_regions[index].z;
         region.area = pending_regions[index].area;
+        region.min_clearance = pending_regions[index].min_clearance;
         region.cells = pending_regions[index].cells;
+        region.robot_inside = false;
+        if (robot_on_grid) {
+
+            for (int dy = -robot_search_cells;
+                 dy <= robot_search_cells && !region.robot_inside;
+                 ++dy) {
+
+                for (int dx = -robot_search_cells;
+                     dx <= robot_search_cells && !region.robot_inside;
+                     ++dx) {
+
+                    std::size_t neighbor_index = 0U;
+                    if (!offsetIndexLocked(
+                            robot_cell, dx, dy, neighbor_index))
+                        continue;
+                    // 检查邻居是否属于本区域
+                    if (region_labels[neighbor_index] ==
+                        static_cast<int>(index))
+                        region.robot_inside = true;
+                }
+            }
+        }
         region.id = matchOrAllocateFeatureId(
             region.x,
             region.y,
@@ -2662,7 +2969,8 @@ void TerrainMappingNode::fillCoveredKeepoutLocked(
 
         for (std::size_t index = 0U; index < terrain_grid_.size(); ++ index) {
 
-            if (terrain_grid_[index].covered_traversable)
+            if (coveredTraversableForForm(
+                    terrain_grid_[index], RobotForm::kH2))
                 mask[index] = 1;
         }
         std::vector<char> dilated = mask;
@@ -2724,6 +3032,21 @@ void TerrainMappingNode::initializeOccupancyGridLocked(
         static_cast<std::int8_t>(-1));
 }
 
+// 填充滚动栅格地图
+bool TerrainMappingNode::fillTerrainGridLocked(
+    nav_msgs::msg::OccupancyGrid &grid,
+    const std_msgs::msg::Header &source_header,
+    const std::function<std::int8_t(const TerrainCell &)> &value_at
+) const {
+
+    if (!terrain_grid_initialized_)
+        return false;
+    initializeOccupancyGridLocked(grid, source_header);
+    for (std::size_t index = 0U; index < terrain_grid_.size(); ++index)
+        grid.data[index] = value_at(terrain_grid_[index]);
+    return true;
+}
+
 namespace {
 
 geometry_msgs::msg::Quaternion yawToQuaternion(const double yaw) {
@@ -2757,6 +3080,8 @@ void TerrainMappingNode::publishTerrainFeatures(
         item.centroid.z = region.z;
         item.area = static_cast<float>(region.area);
         item.portal_ids = region.portal_ids;
+        item.min_clearance = region.min_clearance;
+        item.robot_inside = region.robot_inside;
         message.regions.push_back(std::move(item));
     }
     for (const auto &portal : extracted_portals_) {
@@ -2918,6 +3243,110 @@ void TerrainMappingNode::publishInitialGroundPlane(
     initial_ground_plane_publisher_->publish(plane_cloud);
 }
 
+/**
+ * @brief 处理形态切换
+ * @param msg 1 = h1（高形态），2 = h2（低形态）
+ * @note 形态只改变代价判定的碰撞高度，不改变几何观测。切换后立即重发
+ * 随形态变化的地图；发布方约定使用 reliable + transient_local。
+ */
+void TerrainMappingNode::onForm(
+    const std_msgs::msg::UInt8::ConstSharedPtr msg
+) {
+
+    if (!msg)
+        return;
+    RobotForm form;
+    if (msg->data == 1U) {
+        
+        form = RobotForm::kH1;
+    } else if (msg->data == 2U) {
+        
+        form = RobotForm::kH2;
+    } else {
+        
+        RCLCPP_WARN(
+            get_logger(),
+            "Ignoring /robot_form value %u; expected 1 (h1) or 2 (h2)",
+            msg->data);
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(terrain_mutex_);
+        if (robot_form_ == form)
+            return;
+        robot_form_ = form;
+    }
+    RCLCPP_INFO(
+        get_logger(),
+        "Robot form switch: %s (collision height %.2f m)",
+        form == RobotForm::kH2 ? "h1 -> h2" : "h2 -> h1",
+        formCollisionHeight(form));
+    publishFormDependentMaps();
+}
+
+void TerrainMappingNode::publishFormDependentMaps() {
+
+    std_msgs::msg::Header header;
+    {
+        std::lock_guard<std::mutex> lock(terrain_mutex_);
+        if (!terrain_grid_initialized_ || !last_map_header_valid_)
+            return;
+        header = last_map_header_;
+    }
+
+    // 随形态变化的输出只有这三张图；permissive / covered / keepout /
+    // features 都是 h2 视角派生，与形态无关，无需重发。
+    if (publish_nav_cost_map_ && nav_cost_map_publisher_) {
+
+        nav_msgs::msg::OccupancyGrid nav_cost_map;
+        {
+            std::lock_guard<std::mutex> lock(terrain_mutex_);
+            const bool ready = fillTerrainGridLocked(
+                nav_cost_map,
+                header,
+                [this](const TerrainCell &cell) {
+                    return computeNavCost(cell);
+                });
+            if (!ready)
+                return;
+        }
+        nav_cost_map_publisher_->publish(nav_cost_map);
+    }
+    if (publish_traversability_map_ && traversability_map_publisher_) {
+
+        nav_msgs::msg::OccupancyGrid traversability_map;
+        {
+            std::lock_guard<std::mutex> lock(terrain_mutex_);
+            const bool ready = fillTerrainGridLocked(
+                traversability_map,
+                header,
+                [this](const TerrainCell &cell) {
+                    return computeTraversabilityCost(cell, robot_form_);
+                });
+            if (!ready)
+                return;
+        }
+        traversability_map_publisher_->publish(traversability_map);
+    }
+    if (publish_clearance_map_ && clearance_map_publisher_) {
+
+        nav_msgs::msg::OccupancyGrid clearance_map;
+        {
+            std::lock_guard<std::mutex> lock(terrain_mutex_);
+            const bool ready = fillTerrainGridLocked(
+                clearance_map,
+                header,
+                [this](const TerrainCell &cell) {
+                    return computeClearanceMapValue(cell);
+                });
+            if (!ready)
+                return;
+        }
+        clearance_map_publisher_->publish(clearance_map);
+    }
+}
+
 void TerrainMappingNode::publishDebugOutputs(
     const CloudMsg &source_cloud,
     const std::vector<TerrainPoint> &filtered_points,
@@ -2960,27 +3389,14 @@ void TerrainMappingNode::publishDebugOutputs(
         nav_msgs::msg::OccupancyGrid observed_map;
         {
             std::lock_guard<std::mutex> lock(terrain_mutex_);
-            if (!terrain_grid_initialized_)
+            const bool ready = fillTerrainGridLocked(
+                observed_map,
+                source_cloud.header,
+                [](const TerrainCell &cell) {
+                    return static_cast<std::int8_t>(cell.observed ? 0 : -1);
+                });
+            if (!ready)
                 return;
-
-            observed_map.header = source_cloud.header;
-            observed_map.header.frame_id = odom_frame_;
-            observed_map.info.resolution = static_cast<float>(resolution_);
-            observed_map.info.width = static_cast<std::uint32_t>(
-                terrain_grid_width_cells_);
-            observed_map.info.height = static_cast<std::uint32_t>(
-                terrain_grid_height_cells_);
-            observed_map.info.origin.position.x = terrain_origin_x_;
-            observed_map.info.origin.position.y = terrain_origin_y_;
-            observed_map.info.origin.orientation.w = 1.0;
-            observed_map.data.assign(
-                terrain_grid_.size(),
-                static_cast<std::int8_t>(-1));
-            for (std::size_t index = 0U; index < terrain_grid_.size(); ++ index) {
-
-                if (terrain_grid_[index].observed)
-                    observed_map.data[index] = 0;
-            }
         }
         observed_map_publisher_->publish(observed_map);
     }
@@ -2991,32 +3407,17 @@ void TerrainMappingNode::publishDebugOutputs(
         nav_msgs::msg::OccupancyGrid ground_candidate_map;
         {
             std::lock_guard<std::mutex> lock(terrain_mutex_);
-            if (!terrain_grid_initialized_)
+            const bool ready = fillTerrainGridLocked(
+                ground_candidate_map,
+                source_cloud.header,
+                [](const TerrainCell &cell) {
+                    if (cell.support_seed)
+                        return static_cast<std::int8_t>(100);
+                    return static_cast<std::int8_t>(
+                        cell.support_valid ? 0 : -1);
+                });
+            if (!ready)
                 return;
-
-            ground_candidate_map.header = source_cloud.header;
-            ground_candidate_map.header.frame_id = odom_frame_;
-            ground_candidate_map.info.resolution =
-                static_cast<float>(resolution_);
-            ground_candidate_map.info.width = static_cast<std::uint32_t>(
-                terrain_grid_width_cells_);
-            ground_candidate_map.info.height = static_cast<std::uint32_t>(
-                terrain_grid_height_cells_);
-            ground_candidate_map.info.origin.position.x = terrain_origin_x_;
-            ground_candidate_map.info.origin.position.y = terrain_origin_y_;
-            ground_candidate_map.info.origin.orientation.w = 1.0;
-            ground_candidate_map.data.assign(
-                terrain_grid_.size(),
-                static_cast<std::int8_t>(-1));
-            for (std::size_t index = 0U;
-                 index < terrain_grid_.size();
-                 ++ index) {
-
-                if (terrain_grid_[index].support_seed)
-                    ground_candidate_map.data[index] = 100;
-                else if (terrain_grid_[index].support_valid)
-                    ground_candidate_map.data[index] = 0;
-            }
         }
         ground_candidate_map_publisher_->publish(ground_candidate_map);
     }
@@ -3076,35 +3477,21 @@ void TerrainMappingNode::publishDebugOutputs(
         nav_msgs::msg::OccupancyGrid slope_map;
         {
             std::lock_guard<std::mutex> lock(terrain_mutex_);
-            if (!terrain_grid_initialized_)
+            const bool ready = fillTerrainGridLocked(
+                slope_map,
+                source_cloud.header,
+                [this](const TerrainCell &cell) {
+                    if (!cell.ground_valid)
+                        return static_cast<std::int8_t>(-1);
+                    const double normalized_slope = std::clamp(
+                        cell.slope_deg / slope_visualization_max_deg_,
+                        0.0,
+                        1.0);
+                    return static_cast<std::int8_t>(
+                        std::lround(normalized_slope * 100.0));
+                });
+            if (!ready)
                 return;
-
-            slope_map.header = source_cloud.header;
-            slope_map.header.frame_id = odom_frame_;
-            slope_map.info.resolution = static_cast<float>(resolution_);
-            slope_map.info.width = static_cast<std::uint32_t>(
-                terrain_grid_width_cells_);
-            slope_map.info.height = static_cast<std::uint32_t>(
-                terrain_grid_height_cells_);
-            slope_map.info.origin.position.x = terrain_origin_x_;
-            slope_map.info.origin.position.y = terrain_origin_y_;
-            slope_map.info.origin.orientation.w = 1.0;
-            slope_map.data.assign(
-                terrain_grid_.size(),
-                static_cast<std::int8_t>(-1));
-            for (std::size_t index = 0U; index < terrain_grid_.size(); ++ index) {
-
-                const auto &cell = terrain_grid_[index];
-                if (!cell.ground_valid)
-                    continue;
-
-                const double normalized_slope = std::clamp(
-                    cell.slope_deg / slope_visualization_max_deg_,
-                    0.0,
-                    1.0);
-                slope_map.data[index] = static_cast<std::int8_t>(
-                    std::lround(normalized_slope * 100.0));
-            }
         }
         slope_map_publisher_->publish(slope_map);
     }
@@ -3122,7 +3509,10 @@ void TerrainMappingNode::publishDebugOutputs(
             for (std::size_t index = 0U; index < terrain_grid_.size(); ++ index) {
 
                 const auto &cell = terrain_grid_[index];
-                if (!cell.obstacle_valid || !std::isfinite(cell.obstacle_max_z))
+                const std::uint32_t total_hits =
+                    cell.obstacle_low_count + cell.obstacle_high_count;
+                if (total_hits < min_obstacle_points_ ||
+                    !std::isfinite(cell.obstacle_max_z))
                     continue;
 
                 const std::size_t grid_x = index % terrain_grid_width_cells_;
@@ -3164,30 +3554,17 @@ void TerrainMappingNode::publishDebugOutputs(
         nav_msgs::msg::OccupancyGrid obstacle_map;
         {
             std::lock_guard<std::mutex> lock(terrain_mutex_);
-            if (!terrain_grid_initialized_)
+            const bool ready = fillTerrainGridLocked(
+                obstacle_map,
+                source_cloud.header,
+                [this](const TerrainCell &cell) {
+                    if (obstacleValidForForm(cell, robot_form_))
+                        return static_cast<std::int8_t>(100);
+                    return static_cast<std::int8_t>(
+                        cell.ground_valid ? 0 : -1);
+                });
+            if (!ready)
                 return;
-
-            obstacle_map.header = source_cloud.header;
-            obstacle_map.header.frame_id = odom_frame_;
-            obstacle_map.info.resolution = static_cast<float>(resolution_);
-            obstacle_map.info.width = static_cast<std::uint32_t>(
-                terrain_grid_width_cells_);
-            obstacle_map.info.height = static_cast<std::uint32_t>(
-                terrain_grid_height_cells_);
-            obstacle_map.info.origin.position.x = terrain_origin_x_;
-            obstacle_map.info.origin.position.y = terrain_origin_y_;
-            obstacle_map.info.origin.orientation.w = 1.0;
-            obstacle_map.data.assign(
-                terrain_grid_.size(),
-                static_cast<std::int8_t>(-1));
-            for (std::size_t index = 0U; index < terrain_grid_.size(); ++ index) {
-
-                const auto &cell = terrain_grid_[index];
-                if (cell.obstacle_valid)
-                    obstacle_map.data[index] = 100;
-                else if (cell.ground_valid)
-                    obstacle_map.data[index] = 0;
-            }
         }
         obstacle_map_publisher_->publish(obstacle_map);
     }
@@ -3198,30 +3575,14 @@ void TerrainMappingNode::publishDebugOutputs(
         nav_msgs::msg::OccupancyGrid traversability_map;
         {
             std::lock_guard<std::mutex> lock(terrain_mutex_);
-            if (!terrain_grid_initialized_)
+            const bool ready = fillTerrainGridLocked(
+                traversability_map,
+                source_cloud.header,
+                [this](const TerrainCell &cell) {
+                    return computeTraversabilityCost(cell, robot_form_);
+                });
+            if (!ready)
                 return;
-
-            traversability_map.header = source_cloud.header;
-            traversability_map.header.frame_id = odom_frame_;
-            traversability_map.info.resolution =
-                static_cast<float>(resolution_);
-            traversability_map.info.width = static_cast<std::uint32_t>(
-                terrain_grid_width_cells_);
-            traversability_map.info.height = static_cast<std::uint32_t>(
-                terrain_grid_height_cells_);
-            traversability_map.info.origin.position.x = terrain_origin_x_;
-            traversability_map.info.origin.position.y = terrain_origin_y_;
-            traversability_map.info.origin.orientation.w = 1.0;
-            traversability_map.data.assign(
-                terrain_grid_.size(),
-                static_cast<std::int8_t>(-1));
-            for (std::size_t index = 0U;
-                 index < terrain_grid_.size();
-                 ++index) {
-
-                traversability_map.data[index] =
-                    computeTraversabilityCost(terrain_grid_[index]);
-            }
         }
         traversability_map_publisher_->publish(traversability_map);
     }
@@ -3232,29 +3593,14 @@ void TerrainMappingNode::publishDebugOutputs(
         nav_msgs::msg::OccupancyGrid clearance_map;
         {
             std::lock_guard<std::mutex> lock(terrain_mutex_);
-            if (!terrain_grid_initialized_)
+            const bool ready = fillTerrainGridLocked(
+                clearance_map,
+                source_cloud.header,
+                [this](const TerrainCell &cell) {
+                    return computeClearanceMapValue(cell);
+                });
+            if (!ready)
                 return;
-
-            clearance_map.header = source_cloud.header;
-            clearance_map.header.frame_id = odom_frame_;
-            clearance_map.info.resolution = static_cast<float>(resolution_);
-            clearance_map.info.width = static_cast<std::uint32_t>(
-                terrain_grid_width_cells_);
-            clearance_map.info.height = static_cast<std::uint32_t>(
-                terrain_grid_height_cells_);
-            clearance_map.info.origin.position.x = terrain_origin_x_;
-            clearance_map.info.origin.position.y = terrain_origin_y_;
-            clearance_map.info.origin.orientation.w = 1.0;
-            clearance_map.data.assign(
-                terrain_grid_.size(),
-                static_cast<std::int8_t>(-1));
-            for (std::size_t index = 0U;
-                 index < terrain_grid_.size();
-                 ++index) {
-
-                clearance_map.data[index] =
-                    computeClearanceMapValue(terrain_grid_[index]);
-            }
         }
         clearance_map_publisher_->publish(clearance_map);
     }
@@ -3265,40 +3611,27 @@ void TerrainMappingNode::publishDebugOutputs(
         nav_msgs::msg::OccupancyGrid covered_map;
         {
             std::lock_guard<std::mutex> lock(terrain_mutex_);
-            if (!terrain_grid_initialized_)
+            const bool ready = fillTerrainGridLocked(
+                covered_map,
+                source_cloud.header,
+                [this](const TerrainCell &cell) {
+                    return computeCoveredMapValue(cell);
+                });
+            if (!ready)
                 return;
-
-            covered_map.header = source_cloud.header;
-            covered_map.header.frame_id = odom_frame_;
-            covered_map.info.resolution = static_cast<float>(resolution_);
-            covered_map.info.width = static_cast<std::uint32_t>(
-                terrain_grid_width_cells_);
-            covered_map.info.height = static_cast<std::uint32_t>(
-                terrain_grid_height_cells_);
-            covered_map.info.origin.position.x = terrain_origin_x_;
-            covered_map.info.origin.position.y = terrain_origin_y_;
-            covered_map.info.origin.orientation.w = 1.0;
-            covered_map.data.assign(
-                terrain_grid_.size(),
-                static_cast<std::int8_t>(-1));
-            for (std::size_t index = 0U;
-                 index < terrain_grid_.size();
-                 ++index) {
-
-                covered_map.data[index] =
-                    computeCoveredMapValue(terrain_grid_[index]);
-            }
         }
         covered_map_publisher_->publish(covered_map);
     }
 
     const bool publish_nav_outputs = publish_nav_cost_map_ ||
+        publish_nav_cost_permissive_map_ ||
         publish_covered_keepout_ ||
         publish_terrain_features_ ||
         publish_feature_markers_;
     if (publish_nav_outputs) {
 
         nav_msgs::msg::OccupancyGrid nav_cost_map;
+        nav_msgs::msg::OccupancyGrid nav_cost_permissive_map;
         nav_msgs::msg::OccupancyGrid covered_keepout;
         bool maps_ready = false;
         {
@@ -3320,6 +3653,20 @@ void TerrainMappingNode::publishDebugOutputs(
                             computeNavCost(terrain_grid_[index]);
                     }
                 }
+                if (publish_nav_cost_permissive_map_ &&
+                    nav_cost_permissive_map_publisher_) {
+
+                    initializeOccupancyGridLocked(
+                        nav_cost_permissive_map,
+                        source_cloud.header);
+                    for (std::size_t index = 0U;
+                         index < terrain_grid_.size();
+                         ++index) {
+
+                        nav_cost_permissive_map.data[index] =
+                            computeNavCostPermissive(terrain_grid_[index]);
+                    }
+                }
                 if (publish_covered_keepout_ && covered_keepout_publisher_) {
 
                     initializeOccupancyGridLocked(
@@ -3327,6 +3674,9 @@ void TerrainMappingNode::publishDebugOutputs(
                         source_cloud.header);
                     fillCoveredKeepoutLocked(covered_keepout.data);
                 }
+                last_map_header_ = source_cloud.header;
+                last_map_header_.frame_id = odom_frame_;
+                last_map_header_valid_ = true;
                 maps_ready = true;
             }
         }
@@ -3334,6 +3684,10 @@ void TerrainMappingNode::publishDebugOutputs(
 
             if (publish_nav_cost_map_ && nav_cost_map_publisher_)
                 nav_cost_map_publisher_->publish(nav_cost_map);
+            if (publish_nav_cost_permissive_map_ &&
+                nav_cost_permissive_map_publisher_)
+                nav_cost_permissive_map_publisher_->publish(
+                    nav_cost_permissive_map);
             if (publish_covered_keepout_ && covered_keepout_publisher_)
                 covered_keepout_publisher_->publish(covered_keepout);
             publishTerrainFeatures(source_cloud);

@@ -5,10 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "std_msgs/msg/u_int8.hpp"
 
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav_msgs/msg/odometry.hpp"
@@ -23,6 +26,13 @@
 namespace small_point_lio_map_tools {
 
 class TerrainMappingTestPeer;
+
+// 机器人形态。h1 是高形态（默认行进形态），h2 是低形态（过洞形态）。
+// 数值与 /robot_form 话题的字段值保持一致（1=h1，2=h2）。
+enum class RobotForm : std::uint8_t {
+    kH1 = 1U,
+    kH2 = 2U,
+};
 
 // 与点云时间对应的轻量里程计样本。
 struct OdomSample {
@@ -70,8 +80,11 @@ struct TerrainCell {
     // 只是由邻域格数和拟合残差构成的质量分数，不是概率。
     float ground_confidence{0.0F};
     // 同一栅格内近期高于局部地面的障碍命中。
-    bool obstacle_valid{false};
-    std::uint32_t obstacle_point_count{0U};
+    // 障碍证据按形态分带累计：低带 (min_obstacle_height, h2]，高带 (h2, h1]。
+    // 低带命中对两种形态都是碰撞；高带命中只有 h1 形态会撞（h2 可从下方通过）。
+    // 有效性按需派生，见 obstacleValidForForm()。
+    std::uint32_t obstacle_low_count{0U};
+    std::uint32_t obstacle_high_count{0U};
     float obstacle_max_height{std::numeric_limits<float>::quiet_NaN()};
     float obstacle_max_z{std::numeric_limits<float>::quiet_NaN()};
     std::int64_t obstacle_update_stamp_ns{-1};
@@ -79,7 +92,9 @@ struct TerrainCell {
     bool ceiling_valid{false};
     float ceiling_z{std::numeric_limits<float>::quiet_NaN()};
     float clearance{std::numeric_limits<float>::quiet_NaN()};
-    bool covered_traversable{false};
+    // 毒化扩散：邻域内存在「净空不足（h2 也过不去）」的覆盖格，而本格
+    // 没有观测到顶部。假开放的观测缝隙按致命处理，两种形态都不放行。
+    bool lethal_poisoned{false};
 };
 
 struct TerrainPoint {
@@ -130,6 +145,11 @@ private:
         double y{0.0};
         double z{0.0};
         double area{0.0};
+        // 区域内最小净空（几何量，与形态无关）。行为树/过洞监视节点
+        // 用它对照 h1/h2 判断是否需要切换形态。
+        float min_clearance{0.0F};
+        // 提取时刻车体所在格是否属于本区域。
+        bool robot_inside{false};
         std::vector<std::uint32_t> portal_ids;
         std::vector<std::size_t> cells;
     };
@@ -150,6 +170,9 @@ private:
     // ==================== 输入订阅回调和时间同步 ====================
     void onCloud(const CloudMsg::ConstSharedPtr msg);
     void onOdom(const OdomMsg::ConstSharedPtr msg);
+    void onForm(const std_msgs::msg::UInt8::ConstSharedPtr msg);
+    // 形态切换后立即重发随形态变化的地图，不等下一个更新周期。
+    void publishFormDependentMaps();
     void tryMatchPendingClouds();
     void processMatchedCloud(const MatchedInput &matched_input);
     bool findNearestOdomLocked(
@@ -214,10 +237,21 @@ private:
     // ==================== 顶部覆盖层与可通行性 ====================
     void updateCeilingCandidate(TerrainCell &cell) const;
     void updateCeilingCandidatesLocked();
-    std::int8_t computeTraversabilityCost(const TerrainCell &cell) const;
+    // 低带障碍命中（h2 可撞）与带组合（h1 额外可撞）按形态派生有效性。
+    bool obstacleValidForForm(const TerrainCell &cell, RobotForm form) const;
+    bool coveredTraversableForForm(const TerrainCell &cell, RobotForm form) const;
+    double formCollisionHeight(RobotForm form) const;
+    std::int8_t computeTraversabilityCost(
+        const TerrainCell &cell,
+        RobotForm form) const;
     std::int8_t computeClearanceMapValue(const TerrainCell &cell) const;
     std::int8_t computeCoveredMapValue(const TerrainCell &cell) const;
+    // 当前形态视角（局部规划）与 h2 最宽松视角（全局规划）。
     std::int8_t computeNavCost(const TerrainCell &cell) const;
+    std::int8_t computeNavCost(const TerrainCell &cell, RobotForm form) const;
+    std::int8_t computeNavCostPermissive(const TerrainCell &cell) const;
+    // 致命覆盖格向无顶部观测格的毒化扩散，见 lethal_poisoned 注释。
+    void updateLethalDilationLocked();
 
     // ==================== 覆盖区域、洞口与 keepout ====================
     bool indexToGridLocked(
@@ -245,6 +279,11 @@ private:
     void initializeOccupancyGridLocked(
         nav_msgs::msg::OccupancyGrid &grid,
         const std_msgs::msg::Header &source_header) const;
+    // 填充一张与滚动栅格同形状的逐格值地图；栅格未初始化时返回 false。
+    bool fillTerrainGridLocked(
+        nav_msgs::msg::OccupancyGrid &grid,
+        const std_msgs::msg::Header &source_header,
+        const std::function<std::int8_t(const TerrainCell &)> &value_at) const;
     void publishTerrainFeatures(const CloudMsg &source_cloud);
     void publishFeatureMarkers(const CloudMsg &source_cloud);
 
@@ -279,11 +318,16 @@ private:
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
         nav_cost_map_publisher_;
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
+        nav_cost_permissive_map_publisher_;
+    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr
         covered_keepout_publisher_;
     rclcpp::Publisher<small_point_lio_interfaces::msg::TerrainFeatures>::
         SharedPtr features_publisher_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
         feature_marker_publisher_;
+
+    // ==================== 形态订阅 ====================
+    rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr form_sub_;
 
     // ==================== 时间同步缓存 ====================
     mutable std::mutex sync_mutex_;
@@ -336,7 +380,6 @@ private:
 
     // ==================== 障碍物检测参数 ====================
     double min_obstacle_height_{0.08};
-    double robot_collision_height_{1.50};
     double obstacle_ground_search_radius_{0.30};
     std::size_t min_obstacle_points_{3U};
     double obstacle_hold_time_sec_{0.50};
@@ -348,6 +391,13 @@ private:
     double slope_visualization_max_deg_{25.0};
     double preferred_slope_deg_{10.0};
     double lethal_slope_deg_{25.0};
+    // 双形态整车碰撞高度。h1 为默认行进形态，h2 为过洞低形态；
+    // 多数隧洞净空预期落在 [h2, h1) 区间，只在 h2 形态放行。
+    double robot_height_h1_{1.50};
+    double robot_height_h2_{0.80};
+    RobotForm robot_form_{RobotForm::kH1};
+    // 「净空不足」覆盖格向无顶部观测格的毒化扩散半径（格数），0 关闭。
+    std::size_t covered_lethal_dilation_cells_{1U};
     double robot_footprint_width_{0.50};
     double min_covered_region_area_{0.0};
     double feature_track_distance_{1.50};
@@ -368,6 +418,11 @@ private:
     std::vector<TrackedFeature> tracked_regions_;
     std::vector<TrackedFeature> tracked_portals_;
     std::uint32_t next_feature_id_{1U};
+    // 最近一次地图发布时的车体位置与栅格 header，供形态切换后即时重发布。
+    double last_robot_x_{0.0};
+    double last_robot_y_{0.0};
+    std_msgs::msg::Header last_map_header_;
+    bool last_map_header_valid_{false};
 
     // ==================== 发布开关 ====================
     bool publish_filtered_cloud_{true};
@@ -382,6 +437,7 @@ private:
     bool publish_clearance_map_{true};
     bool publish_covered_map_{true};
     bool publish_nav_cost_map_{true};
+    bool publish_nav_cost_permissive_map_{true};
     bool publish_covered_keepout_{true};
     bool publish_terrain_features_{true};
     bool publish_feature_markers_{true};

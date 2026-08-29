@@ -75,8 +75,10 @@ terrain_mapping_node:
     lethal_slope_deg: 25.0 # 致命坡度
 
     # 规划用代价图 / 洞口特征。车宽同时用于碎斑过滤和洞口最小宽度。
-    # nav_cost_map 给 Nav2 StaticLayer；covered_map / clearance_map 仍是调试话题。
-    # 局部栅格在 odom。后续 map 系 rasterizer 应重发布 features 位姿，不要贴瓦片。
+    # nav_cost_map（当前形态）给局部 StaticLayer；nav_cost_map_permissive
+    # （h2 最宽松视角）给全局 StaticLayer；covered_map / clearance_map 仍是
+    # 调试话题。局部栅格在 odom。后续 map 系 rasterizer 应重发布 features
+    # 位姿，不要贴瓦片。
     robot_footprint_width: 0.50
     # 0 表示用车宽平方作为最小覆盖区域面积。
     min_covered_region_area: 0.0
@@ -84,6 +86,20 @@ terrain_mapping_node:
     covered_keepout_inflation_cells: 1
     # 行为树可通过动态参数关掉 keepout，而不改几何 nav_cost_map。
     covered_keepout_enable: true
+
+    # 双形态整车碰撞高度（从局部地面到最高碰撞部位，按实车测量）。
+    # h1 是默认行进形态；h2 是过洞低形态。多数隧洞净空预期落在
+    # [h2, h1) 区间：h1 视角是致命障碍，切到 h2 后放行。
+    # 注意：必须满足 min_obstacle_height < h2 <= h1。
+    robot_height_h1: 1.50 # TODO 实车标定
+    robot_height_h2: 0.80 # TODO 实车标定
+    # 启动形态：1 = h1，2 = h2。运行时以 /robot_form（1/2，reliable +
+    # transient_local）为准，由适配节点在形态切换完成后发布。
+    robot_form_initial: 1
+    # 「净空不足（h2 也过不去）」的覆盖格向无顶部观测格的毒化扩散半径
+    # （格数，0.10 m/格）。用于把低矮结构的观测缝隙按致命处理，防止
+    # 规划器把假开放的洞口当平地。0 关闭。
+    covered_lethal_dilation_cells: 1
 
     # 输出开关。
     publish_filtered_cloud: false
@@ -98,6 +114,7 @@ terrain_mapping_node:
     publish_clearance_map: true
     publish_covered_map: true
     publish_nav_cost_map: true
+    publish_nav_cost_permissive_map: true
     publish_covered_keepout: true
     publish_terrain_features: true
     publish_feature_markers: true
