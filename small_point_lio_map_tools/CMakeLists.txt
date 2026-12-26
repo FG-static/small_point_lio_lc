@@ -16,6 +16,8 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(small_point_lio_interfaces REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(visualization_msgs REQUIRED)
 
 add_executable(terrain_mapping_node
@@ -48,6 +50,20 @@ add_executable(fake_form_adapter_node
   src/fake_form_adapter_node.cpp
 )
 
+add_library(tsdf_mapping STATIC src/tsdf_mapping_node.cpp)
+target_include_directories(tsdf_mapping PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ament_target_dependencies(tsdf_mapping
+  rclcpp
+  nav_msgs
+  sensor_msgs
+  std_msgs
+  tf2
+  tf2_ros
+)
+
+add_executable(tsdf_mapping_node src/tsdf_mapping_main.cpp)
+target_link_libraries(tsdf_mapping_node tsdf_mapping)
+
 target_include_directories(portal_transit_node
   PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -69,6 +85,11 @@ ament_target_dependencies(fake_form_adapter_node
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+
+  ament_add_gtest(tsdf_mapping_node_test test/tsdf_mapping_node_test.cpp)
+  if(TARGET tsdf_mapping_node_test)
+    target_link_libraries(tsdf_mapping_node_test tsdf_mapping)
+  endif()
 
   ament_add_gtest(terrain_mapping_node_test
     test/terrain_mapping_node_test.cpp
@@ -107,6 +128,7 @@ install(TARGETS
   terrain_mapping_node
   portal_transit_node
   fake_form_adapter_node
+  tsdf_mapping_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
