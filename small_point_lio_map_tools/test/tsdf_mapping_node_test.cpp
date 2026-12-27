@@ -4,12 +4,15 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <initializer_list>
 #include <limits>
 #include <set>
 
+#include "geometry_msgs/msg/transform_stamped.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
+#include "tf2_ros/static_transform_broadcaster.h"
 
 namespace small_point_lio_map_tools {
 namespace {
@@ -117,6 +120,62 @@ TEST_F(TSDFMappingTest, AccumulatesHitsAndRetainsSnapshotWithoutTF) {
     EXPECT_EQ(retained->header, second.header);
     EXPECT_EQ(retained->width, expected.size());
     EXPECT_EQ(centers(*retained), expected);
+}
+
+TEST_F(TSDFMappingTest, PublishesSurfaceNearHitWhenLidarTfExists) {
+    const std::string input = "/tsdf_surface_test/input";
+    const std::string surface = "/tsdf_surface_test/surface";
+    rclcpp::NodeOptions options;
+    options.parameter_overrides({
+        rclcpp::Parameter("cloud_topic", input),
+        rclcpp::Parameter("surface_voxels_topic", surface),
+        rclcpp::Parameter("resolution", 0.5),
+        rclcpp::Parameter("truncation_distance", 0.4)});
+    auto mapper = std::make_shared<TSDFMappingNode>(options);
+    auto probe = std::make_shared<rclcpp::Node>("tsdf_surface_probe");
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(mapper);
+    executor.add_node(probe);
+
+    tf2_ros::StaticTransformBroadcaster static_tf(probe);
+    geometry_msgs::msg::TransformStamped lidar_tf;
+    lidar_tf.header.stamp = probe->now();
+    lidar_tf.header.frame_id = "odom";
+    lidar_tf.child_frame_id = "livox_frame";
+    lidar_tf.transform.rotation.w = 1.0;
+    static_tf.sendTransform(lidar_tf);
+
+    const auto waitUntil = [&](const auto & ready) {
+        const auto deadline = std::chrono::steady_clock::now() + 4s;
+        while (!ready() && std::chrono::steady_clock::now() < deadline)
+            executor.spin_once(20ms);
+        return ready();
+    };
+
+    auto publisher = probe->create_publisher<Cloud>(input, rclcpp::SensorDataQoS());
+    Cloud::ConstSharedPtr map;
+    auto reader = probe->create_subscription<Cloud>(
+        surface, rclcpp::QoS(1).reliable().transient_local(),
+        [&](Cloud::ConstSharedPtr msg) { map = msg; });
+    ASSERT_TRUE(waitUntil([&] { return publisher->get_subscription_count() > 0; }));
+
+    const auto cloud = makeCloud(4, {{2.0F, 0.0F, 0.0F}});
+    for (int i = 0; i < 10 && !(map && map->width > 0); ++i) {
+        publisher->publish(cloud);
+        waitUntil([&] { return map && map->width > 0; });
+    }
+    ASSERT_TRUE(map);
+    ASSERT_GT(map->width, 0u);
+
+    bool near_hit = false;
+    for (const auto & center : centers(*map)) {
+        if (std::abs(center[0] - 2.0F) <= 0.5F &&
+            std::abs(center[1]) <= 0.5F &&
+            std::abs(center[2]) <= 0.5F) {
+            near_hit = true;
+        }
+    }
+    EXPECT_TRUE(near_hit);
 }
 
 }  // namespace

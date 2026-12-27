@@ -96,6 +96,14 @@ TSDFMappingNode::TSDFMappingNode(const rclcpp::NodeOptions & options)
 
             publishCloud(free_voxels_pub_, free_voxels_);
         });
+    surface_voxels_pub_ = create_publisher<CloudMsg>(
+        surface_voxels_topic_, rclcpp::QoS(1).reliable().transient_local());
+    publish_surface_timer_ = create_wall_timer(
+        std::chrono::milliseconds(200),
+        [this]() {
+
+            publishSurfaceCloud();
+        });
 
     // 默认兼容 best_effort 传感器流。回放超大点云时可与可靠发布端配对启用重传。
     rclcpp::SubscriptionOptions cloud_options;
@@ -115,14 +123,17 @@ TSDFMappingNode::TSDFMappingNode(const rclcpp::NodeOptions & options)
     RCLCPP_INFO(
         get_logger(),
         "TSDF mapping input: cloud=%s odom=%s odom_frame=%s "
-        "base_frame=%s lidar_frame=%s occupied_cloud=%s resolution=%.3f m",
+        "base_frame=%s lidar_frame=%s occupied_cloud=%s surface_cloud=%s "
+        "resolution=%.3f m truncation=%.3f m",
         cloud_topic_.c_str(),
         odom_topic_.c_str(),
         odom_frame_.c_str(),
         base_frame_.c_str(),
         lidar_frame_.c_str(),
         occupied_voxels_topic_.c_str(),
-        resolution_);
+        surface_voxels_topic_.c_str(),
+        resolution_,
+        truncation_distance_);
 }
 
 void TSDFMappingNode::loadParams() {
@@ -136,15 +147,27 @@ void TSDFMappingNode::loadParams() {
         "occupied_voxels_topic", occupied_voxels_topic_);
     free_voxels_topic_ = declare_parameter<std::string>(
         "free_voxels_topic", free_voxels_topic_);
+    surface_voxels_topic_ = declare_parameter<std::string>(
+        "surface_voxels_topic", surface_voxels_topic_);
     resolution_ = static_cast<float>(declare_parameter<double>("resolution", kDefaultResolution));
+    truncation_distance_ = static_cast<float>(
+        declare_parameter<double>("truncation_distance", kDefaultTruncationDistance));
 
     if (!std::isfinite(resolution_) || resolution_ <= 0.0F) {
 
         RCLCPP_WARN(get_logger(), "Invalid resolution, using %.2f m", kDefaultResolution);
         resolution_ = kDefaultResolution;
     }
+    if (!std::isfinite(truncation_distance_) || truncation_distance_ <= 0.0F) {
+
+        RCLCPP_WARN(
+            get_logger(), "Invalid truncation_distance, using %.2f m",
+            kDefaultTruncationDistance);
+        truncation_distance_ = kDefaultTruncationDistance;
+    }
     if (occupied_voxels_topic_.empty()) occupied_voxels_topic_ = "/tsdf/occupied_cloud";
     if (free_voxels_topic_.empty()) free_voxels_topic_ = "/tsdf/free_cloud";
+    if (surface_voxels_topic_.empty()) surface_voxels_topic_ = "/tsdf/surface_cloud";
     if (cloud_topic_.empty()) cloud_topic_ = "/cloud_registered";
     if (odom_topic_.empty()) odom_topic_ = "/Odometry";
     if (odom_frame_.empty()) odom_frame_ = "odom";
@@ -236,6 +259,7 @@ void TSDFMappingNode::onCloud(const CloudMsg::ConstSharedPtr msg) {
                     if (key == hit_key) continue;
                     if (occupied_voxels_.count(key) == 0) free_voxels_.insert(key);
                 }
+                integrateTsdf(origin, hit);
             } catch (const std::exception &) {
 
             }
@@ -248,8 +272,69 @@ void TSDFMappingNode::onCloud(const CloudMsg::ConstSharedPtr msg) {
     pending_map_header_ = msg->header;
     RCLCPP_INFO_THROTTLE(
         get_logger(), *get_clock(), 1000,
-        "cloud stamp=%.3f valid=%zu occupied_voxels=%zu",
-        stampToNanoseconds(msg->header.stamp) * 1e-9, valid_count, occupied_voxels_.size());
+        "cloud stamp=%.3f valid=%zu occupied_voxels=%zu tsdf_voxels=%zu",
+        stampToNanoseconds(msg->header.stamp) * 1e-9, valid_count,
+        occupied_voxels_.size(), tsdf_voxels_.size());
+}
+
+// 计算 s = ||P - O|| - (C - O) * d
+void TSDFMappingNode::integrateTsdf(
+    const std::array<double, 3> & origin,
+    const std::array<double, 3> & hit) {
+
+    // ||P - O||
+    const double dx = hit[0] - origin[0];
+    const double dy = hit[1] - origin[1];
+    const double dz = hit[2] - origin[2];
+    const double length = std::hypot(dx, dy, dz);
+    if (!(length > 1e-6)) return;
+
+    // 射线走到命中点后方一个截断距离，只更新表面附近的体素。
+    const std::array<double, 3> direction{dx / length, dy / length, dz / length}; // d
+    const std::array<double, 3> ray_end{
+        hit[0] + truncation_distance_ * direction[0],
+        hit[1] + truncation_distance_ * direction[1],
+        hit[2] + truncation_distance_ * direction[2]};
+
+    VoxelDDA ray(origin, ray_end, resolution_);
+    while (const auto segment = ray.next()) {
+
+        const VoxelKey key{
+            segment->index[0], segment->index[1], segment->index[2]};
+        // C
+        const double center_x = (static_cast<double>(key.x) + 0.5) * resolution_;
+        const double center_y = (static_cast<double>(key.y) + 0.5) * resolution_;
+        const double center_z = (static_cast<double>(key.z) + 0.5) * resolution_;
+        // (C - O) * d
+        const double projection =
+            (center_x - origin[0]) * direction[0] +
+            (center_y - origin[1]) * direction[1] +
+            (center_z - origin[2]) * direction[2];
+        const double sdf = length - projection; // s = ||P - O|| - (C - O) * d
+        if (std::abs(sdf) > truncation_distance_) continue;
+
+        auto & voxel = tsdf_voxels_[key];
+        const float measurement = static_cast<float>(sdf);
+        const float new_weight = voxel.weight + 1.0F;
+        // 乘权重以实现多次均值统计出稳定结果的效果
+        voxel.distance = (voxel.distance * voxel.weight + measurement) / new_weight;
+        voxel.weight = new_weight;
+    }
+}
+
+void TSDFMappingNode::publishSurfaceCloud() {
+
+    std::unordered_set<VoxelKey, VoxelKeyHash> surface_voxels;
+    const float surface_band = 0.5F * resolution_;
+    for (const auto & entry : tsdf_voxels_) {
+
+        if (entry.second.weight > 0.0F &&
+            std::abs(entry.second.distance) <= surface_band) {
+
+            surface_voxels.insert(entry.first);
+        }
+    }
+    publishCloud(surface_voxels_pub_, surface_voxels);
 }
 
 void TSDFMappingNode::publishCloud(
