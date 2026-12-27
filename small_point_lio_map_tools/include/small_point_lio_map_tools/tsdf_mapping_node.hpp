@@ -42,17 +42,20 @@ private:
 
     // 每个被回波端点命中过的体素只存一次。集合外的空间仍是未知的。
     std::unordered_set<VoxelKey, VoxelKeyHash> occupied_voxels_;
+    std::unordered_set<VoxelKey, VoxelKeyHash> free_voxels_;
     static constexpr double kDefaultResolution = 0.20;
     float resolution_{kDefaultResolution};
 
     // 两次地图发布之间只保留最后一帧有效点云的时间和坐标系，所有帧都会参与累积。
     std::optional<std_msgs::msg::Header> pending_map_header_;
-    rclcpp::TimerBase::SharedPtr publish_timer_;
+    rclcpp::TimerBase::SharedPtr publish_occupied_timer_;
+    rclcpp::TimerBase::SharedPtr publish_free_timer_;
 
     rclcpp::Subscription<CloudMsg>::SharedPtr cloud_sub_;
     rclcpp::Subscription<OdomMsg>::SharedPtr odom_sub_;
 
     rclcpp::Publisher<CloudMsg>::SharedPtr occupied_voxels_pub_;
+    rclcpp::Publisher<CloudMsg>::SharedPtr free_voxels_pub_;
 
     std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
@@ -63,9 +66,12 @@ private:
     std::string base_frame_{"base_link"};
     std::string lidar_frame_{"livox_frame"};
     std::string occupied_voxels_topic_{"/tsdf/occupied_cloud"};
+    std::string free_voxels_topic_{"/tsdf/free_cloud"};
 
     void loadParams();
-    void publishOccupiedCloud();
+    void publishCloud(
+        rclcpp::Publisher<CloudMsg>::SharedPtr pub,
+        const std::unordered_set<VoxelKey, VoxelKeyHash> & voxels);
 
     std::int64_t stampToNanoseconds(const rclcpp::Time &stamp) const;
 

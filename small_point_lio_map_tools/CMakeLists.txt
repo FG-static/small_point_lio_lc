@@ -86,6 +86,15 @@ ament_target_dependencies(fake_form_adapter_node
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
 
+  # DDA 遍历只用 C++17 标准库，单独验证几何计算，不链接节点和 ROS 通信库。
+  add_executable(voxel_dda_demo examples/voxel_dda_demo.cpp)
+  target_include_directories(voxel_dda_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+  ament_add_gtest(voxel_dda_test test/voxel_dda_test.cpp)
+  if(TARGET voxel_dda_test)
+    target_include_directories(voxel_dda_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  endif()
+
   ament_add_gtest(tsdf_mapping_node_test test/tsdf_mapping_node_test.cpp)
   if(TARGET tsdf_mapping_node_test)
     target_link_libraries(tsdf_mapping_node_test tsdf_mapping)

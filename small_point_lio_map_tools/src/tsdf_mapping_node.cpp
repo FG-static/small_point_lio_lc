@@ -5,11 +5,16 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <limits>
+#include <rclcpp/duration.hpp>
+#include <tf2/exceptions.hpp>
 
+#include "geometry_msgs/msg/transform_stamped.hpp"
 #include "rclcpp/qos_overriding_options.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
+#include "small_point_lio_map_tools/voxel_dda.hpp"
 #include "tf2/exceptions.h"
 
 namespace small_point_lio_map_tools {
@@ -77,9 +82,20 @@ TSDFMappingNode::TSDFMappingNode(const rclcpp::NodeOptions & options)
     // 保留最近一份完整地图，便于回放暂停后再打开 RViz 查看。
     occupied_voxels_pub_ = create_publisher<CloudMsg>(
         occupied_voxels_topic_, rclcpp::QoS(1).reliable().transient_local());
-    publish_timer_ = create_wall_timer(
+    publish_occupied_timer_ = create_wall_timer(
         std::chrono::milliseconds(200),
-        std::bind(&TSDFMappingNode::publishOccupiedCloud, this));
+        [this]() {
+
+            publishCloud(occupied_voxels_pub_, occupied_voxels_);
+        });
+    free_voxels_pub_ = create_publisher<CloudMsg>(
+        free_voxels_topic_, rclcpp::QoS(1).reliable().transient_local());
+    publish_free_timer_ = create_wall_timer(
+        std::chrono::milliseconds(200),
+        [this]() {
+
+            publishCloud(free_voxels_pub_, free_voxels_);
+        });
 
     // 默认兼容 best_effort 传感器流。回放超大点云时可与可靠发布端配对启用重传。
     rclcpp::SubscriptionOptions cloud_options;
@@ -118,6 +134,8 @@ void TSDFMappingNode::loadParams() {
     lidar_frame_ = declare_parameter<std::string>("lidar_frame", lidar_frame_);
     occupied_voxels_topic_ = declare_parameter<std::string>(
         "occupied_voxels_topic", occupied_voxels_topic_);
+    free_voxels_topic_ = declare_parameter<std::string>(
+        "free_voxels_topic", free_voxels_topic_);
     resolution_ = static_cast<float>(declare_parameter<double>("resolution", kDefaultResolution));
 
     if (!std::isfinite(resolution_) || resolution_ <= 0.0F) {
@@ -126,6 +144,7 @@ void TSDFMappingNode::loadParams() {
         resolution_ = kDefaultResolution;
     }
     if (occupied_voxels_topic_.empty()) occupied_voxels_topic_ = "/tsdf/occupied_cloud";
+    if (free_voxels_topic_.empty()) free_voxels_topic_ = "/tsdf/free_cloud";
     if (cloud_topic_.empty()) cloud_topic_ = "/cloud_registered";
     if (odom_topic_.empty()) odom_topic_ = "/Odometry";
     if (odom_frame_.empty()) odom_frame_ = "odom";
@@ -173,15 +192,55 @@ void TSDFMappingNode::onCloud(const CloudMsg::ConstSharedPtr msg) {
     sensor_msgs::PointCloud2ConstIterator<float> iter_y(*msg, "y");
     sensor_msgs::PointCloud2ConstIterator<float> iter_z(*msg, "z");
 
+    // 查不到雷达原点时退回端点占据，不发射线。
+    bool have_lidar_origin = false;
+    VoxelDDA::Point origin{0.0, 0.0, 0.0};
+    try {
+        const auto lidar_tf = tf_buffer_->lookupTransform(
+            odom_frame_, lidar_frame_, msg->header.stamp,
+            rclcpp::Duration::from_seconds(0.05));
+        origin = {
+            lidar_tf.transform.translation.x,
+            lidar_tf.transform.translation.y,
+            lidar_tf.transform.translation.z};
+        have_lidar_origin = true;
+    } catch (const tf2::TransformException & error) {
+
+        RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "No lidar TF at cloud stamp, skipping rays: %s", error.what());
+    }
+
     std::size_t valid_count = 0;
     for (; iter_x != iter_x.end(); ++iter_x, ++iter_y, ++iter_z) {
 
-        VoxelKey key;
-        if (!voxelIndex(*iter_x, resolution_, key.x) ||
-            !voxelIndex(*iter_y, resolution_, key.y) ||
-            !voxelIndex(*iter_z, resolution_, key.z))
+        VoxelDDA::Point hit{*iter_x, *iter_y, *iter_z};
+
+        VoxelKey hit_key;
+        if (!voxelIndex(*iter_x, resolution_, hit_key.x) ||
+            !voxelIndex(*iter_y, resolution_, hit_key.y) ||
+            !voxelIndex(*iter_z, resolution_, hit_key.z))
             continue;
-        occupied_voxels_.insert(key);
+        occupied_voxels_.insert(hit_key);
+        free_voxels_.erase(hit_key);
+
+        if (have_lidar_origin) {
+            try {
+
+                VoxelDDA ray(origin, hit, resolution_);
+                while (const auto segment = ray.next()) {
+
+                    VoxelKey key{
+                        segment->index[0], segment->index[1], segment->index[2]};
+                    // 命中格保持占据，射线只把到达终点前穿过的格子标成自由。
+                    if (key == hit_key) continue;
+                    if (occupied_voxels_.count(key) == 0) free_voxels_.insert(key);
+                }
+            } catch (const std::exception &) {
+
+            }
+        }
+
         ++valid_count;
     }
 
@@ -193,7 +252,9 @@ void TSDFMappingNode::onCloud(const CloudMsg::ConstSharedPtr msg) {
         stampToNanoseconds(msg->header.stamp) * 1e-9, valid_count, occupied_voxels_.size());
 }
 
-void TSDFMappingNode::publishOccupiedCloud() {
+void TSDFMappingNode::publishCloud(
+    rclcpp::Publisher<CloudMsg>::SharedPtr pub,
+    const std::unordered_set<VoxelKey, VoxelKeyHash> & voxels) {
 
     if (!pending_map_header_) return;
 
@@ -207,12 +268,12 @@ void TSDFMappingNode::publishOccupiedCloud() {
     // 这些字段表示 cloud 数据中不同字节偏移存的内容，当前是
     //        x   y   z    padding
     // offset 0-4 0-8 0-12 0-16
-    modifier.resize(occupied_voxels_.size());
+    modifier.resize(voxels.size());
 
     sensor_msgs::PointCloud2Iterator<float> x(cloud, "x"); // 操作的点云为 cloud，访问的字段名称为 "x"
     sensor_msgs::PointCloud2Iterator<float> y(cloud, "y");
     sensor_msgs::PointCloud2Iterator<float> z(cloud, "z");
-    for (const auto & key : occupied_voxels_) {
+    for (const auto & key : voxels) {
 
         // 每格用几何中心表示，重复观测或改变输入点的顺序都不会移动该点。
         *x = (key.x + 0.5F) * resolution_;
@@ -223,8 +284,8 @@ void TSDFMappingNode::publishOccupiedCloud() {
         ++y;
         ++z;
     }
-    occupied_voxels_pub_->publish(cloud);
-    pending_map_header_.reset();
+    pub->publish(cloud);
+    // 两个定时器共用这份 header，这里不清掉，否则先运行的那个会让另一个直接返回。
 
     // 射线积分才需要雷达原点。保留原点诊断，TF 暂缺时仍可发布端点占据图。
     try {
