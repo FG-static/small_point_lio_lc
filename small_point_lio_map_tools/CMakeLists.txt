@@ -100,6 +100,12 @@ if(BUILD_TESTING)
     target_link_libraries(tsdf_mapping_node_test tsdf_mapping)
   endif()
 
+  # 块哈希只用 C++17 标准库，单独验证负坐标分块和块内索引。
+  ament_add_gtest(tsdf_block_hash_test test/tsdf_block_hash_test.cpp)
+  if(TARGET tsdf_block_hash_test)
+    target_include_directories(tsdf_block_hash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  endif()
+
   ament_add_gtest(terrain_mapping_node_test
     test/terrain_mapping_node_test.cpp
     src/terrain_mapping_node.cpp

@@ -272,9 +272,9 @@ void TSDFMappingNode::onCloud(const CloudMsg::ConstSharedPtr msg) {
     pending_map_header_ = msg->header;
     RCLCPP_INFO_THROTTLE(
         get_logger(), *get_clock(), 1000,
-        "cloud stamp=%.3f valid=%zu occupied_voxels=%zu tsdf_voxels=%zu",
+        "cloud stamp=%.3f valid=%zu occupied_voxels=%zu tsdf_voxels=%zu tsdf_blocks=%zu",
         stampToNanoseconds(msg->header.stamp) * 1e-9, valid_count,
-        occupied_voxels_.size(), tsdf_voxels_.size());
+        occupied_voxels_.size(), tsdf_map_.voxelCount(), tsdf_map_.blockCount());
 }
 
 // 计算 s = ||P - O|| - (C - O) * d
@@ -313,7 +313,7 @@ void TSDFMappingNode::integrateTsdf(
         const double sdf = length - projection; // s = ||P - O|| - (C - O) * d
         if (std::abs(sdf) > truncation_distance_) continue;
 
-        auto & voxel = tsdf_voxels_[key];
+        auto & voxel = tsdf_map_.touch(key);
         const float measurement = static_cast<float>(sdf);
         const float new_weight = voxel.weight + 1.0F;
         // 乘权重以实现多次均值统计出稳定结果的效果
@@ -326,14 +326,14 @@ void TSDFMappingNode::publishSurfaceCloud() {
 
     std::unordered_set<VoxelKey, VoxelKeyHash> surface_voxels;
     const float surface_band = 0.5F * resolution_;
-    for (const auto & entry : tsdf_voxels_) {
+    tsdf_map_.forEachVoxel(
+        [&](const VoxelKey & key, const TsdfVoxel & voxel) {
+            if (voxel.weight > 0.0F &&
+                std::abs(voxel.distance) <= surface_band) {
 
-        if (entry.second.weight > 0.0F &&
-            std::abs(entry.second.distance) <= surface_band) {
-
-            surface_voxels.insert(entry.first);
-        }
-    }
+                surface_voxels.insert(key);
+            }
+        });
     publishCloud(surface_voxels_pub_, surface_voxels);
 }
 

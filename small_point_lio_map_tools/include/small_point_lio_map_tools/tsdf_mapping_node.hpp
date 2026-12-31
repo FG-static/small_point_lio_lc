@@ -7,7 +7,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 
 #include "nav_msgs/msg/odometry.hpp"
@@ -16,29 +15,12 @@
 #include "rclcpp/subscription.hpp"
 #include "rclcpp/timer.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
+#include "small_point_lio_map_tools/tsdf_block_hash.hpp"
 #include "std_msgs/msg/header.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_listener.h"
 
 namespace small_point_lio_map_tools {
-
-// 以 odom 原点为网格原点。每个轴的索引 i 覆盖 [i*r, (i+1)*r)，r 是体素边长。
-struct VoxelKey {
-    int x;
-    int y;
-    int z;
-    bool operator==(const VoxelKey & other) const noexcept;
-};
-
-struct VoxelKeyHash {
-    std::size_t operator()(const VoxelKey & key) const noexcept;
-};
-
-// 一个体素里融合后的截断有符号距离。distance > 0 表示中心在表面前方。
-struct TsdfVoxel {
-    float distance{0.0F};
-    float weight{0.0F};
-};
 
 class TSDFMappingNode final : public rclcpp::Node {
 public:
@@ -51,7 +33,7 @@ private:
     // 每个被回波端点命中过的体素只存一次。集合外的空间仍是未知的。
     std::unordered_set<VoxelKey, VoxelKeyHash> occupied_voxels_;
     std::unordered_set<VoxelKey, VoxelKeyHash> free_voxels_;
-    std::unordered_map<VoxelKey, TsdfVoxel, VoxelKeyHash> tsdf_voxels_;
+    TsdfBlockHash tsdf_map_;
     static constexpr double kDefaultResolution = 0.20;
     static constexpr double kDefaultTruncationDistance = 0.40;
     float resolution_{kDefaultResolution};
