@@ -106,6 +106,12 @@ if(BUILD_TESTING)
     target_include_directories(tsdf_block_hash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
 
+  # 独立构造解析距离场，分开验证表面提取的几何误差与 ROS 消息发布。
+  ament_add_gtest(tsdf_surface_test test/tsdf_surface_test.cpp)
+  if(TARGET tsdf_surface_test)
+    target_include_directories(tsdf_surface_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  endif()
+
   ament_add_gtest(terrain_mapping_node_test
     test/terrain_mapping_node_test.cpp
     src/terrain_mapping_node.cpp

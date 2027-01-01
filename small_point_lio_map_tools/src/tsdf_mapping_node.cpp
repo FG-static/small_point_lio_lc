@@ -14,6 +14,7 @@
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "rclcpp/qos_overriding_options.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
+#include "small_point_lio_map_tools/tsdf_surface.hpp"
 #include "small_point_lio_map_tools/voxel_dda.hpp"
 #include "tf2/exceptions.h"
 
@@ -53,6 +54,21 @@ bool voxelIndex(float coordinate, float resolution, int & index) {
         return false;
     index = static_cast<int>(cell);
     return true;
+}
+
+// 三类地图共用 XYZ 格式。每个点占 16 字节，x、y、z 从偏移 0、4、8 开始，
+// 最后 4 字节为填充。空地图也保留字段和 height=1，供订阅者清掉上一次的结果。
+sensor_msgs::msg::PointCloud2 makeXYZCloud(
+    const std_msgs::msg::Header & header, std::size_t count) {
+        
+    sensor_msgs::msg::PointCloud2 cloud;
+    cloud.header = header;
+    cloud.height = 1;
+    cloud.is_dense = true;
+    sensor_msgs::PointCloud2Modifier modifier(cloud);
+    modifier.setPointCloud2FieldsByString(1, "xyz");
+    modifier.resize(count);
+    return cloud;
 }
 
 }  // namespace
@@ -323,18 +339,27 @@ void TSDFMappingNode::integrateTsdf(
 }
 
 void TSDFMappingNode::publishSurfaceCloud() {
+    
+    if (!pending_map_header_) return;
 
-    std::unordered_set<VoxelKey, VoxelKeyHash> surface_voxels;
-    const float surface_band = 0.5F * resolution_;
-    tsdf_map_.forEachVoxel(
-        [&](const VoxelKey & key, const TsdfVoxel & voxel) {
-            if (voxel.weight > 0.0F &&
-                std::abs(voxel.distance) <= surface_band) {
-
-                surface_voxels.insert(key);
-            }
-        });
-    publishCloud(surface_voxels_pub_, surface_voxels);
+    // 从整张块哈希地图提取交点。零交叉有可能为空，例如只有单侧观测时，
+    // 仍应发布本次的空快照，不能把上一张有表面的地图一直留给订阅者。
+    const auto points = extractTsdfSurface(tsdf_map_, resolution_);
+    auto cloud = makeXYZCloud(*pending_map_header_, points.size());
+    if (!points.empty()) {
+        
+        // xyz 指向当前点的 x，从这里起的三个连续 float 依次写入 x、y、z。
+        // 只在写 ROS 消息时转成 FLOAT32，保留交点在体素内部的偏移。
+        sensor_msgs::PointCloud2Iterator<float> xyz(cloud, "x");
+        for (const auto & point : points) {
+            
+            xyz[0] = static_cast<float>(point[0]);
+            xyz[1] = static_cast<float>(point[1]);
+            xyz[2] = static_cast<float>(point[2]);
+            ++xyz;
+        }
+    }
+    surface_voxels_pub_->publish(cloud);
 }
 
 void TSDFMappingNode::publishCloud(
@@ -343,34 +368,22 @@ void TSDFMappingNode::publishCloud(
 
     if (!pending_map_header_) return;
 
-    CloudMsg cloud;
-    cloud.header = *pending_map_header_;
-    cloud.is_dense = true;
-    // 调整点云大小
-    sensor_msgs::PointCloud2Modifier modifier(cloud);
-    modifier.setPointCloud2FieldsByString(1, "xyz"); // 表示使用 1 组字段 xyz 描述点云（实际生成字段 x, y, z）
-    // 如果是 modifier.setPointCloud2FieldsByString(2, "rgba"); 实际生成字段 x, y, z, rgba
-    // 这些字段表示 cloud 数据中不同字节偏移存的内容，当前是
-    //        x   y   z    padding
-    // offset 0-4 0-8 0-12 0-16
-    modifier.resize(voxels.size());
-
-    sensor_msgs::PointCloud2Iterator<float> x(cloud, "x"); // 操作的点云为 cloud，访问的字段名称为 "x"
-    sensor_msgs::PointCloud2Iterator<float> y(cloud, "y");
-    sensor_msgs::PointCloud2Iterator<float> z(cloud, "z");
-    for (const auto & key : voxels) {
-
-        // 每格用几何中心表示，重复观测或改变输入点的顺序都不会移动该点。
-        *x = (key.x + 0.5F) * resolution_;
-        *y = (key.y + 0.5F) * resolution_;
-        *z = (key.z + 0.5F) * resolution_;
-        // 移动迭代器到下一个点的对应字段
-        ++x;
-        ++y;
-        ++z;
+    auto cloud = makeXYZCloud(*pending_map_header_, voxels.size());
+    // 空数组没有第一个点，不能在其上构造 PointCloud2Iterator。
+    if (!voxels.empty()) {
+        
+        sensor_msgs::PointCloud2Iterator<float> xyz(cloud, "x");
+        for (const auto & key : voxels) {
+            
+            // 占据图和自由空间图仍按格子显示，每格用它的几何中心表示。
+            xyz[0] = (key.x + 0.5F) * resolution_;
+            xyz[1] = (key.y + 0.5F) * resolution_;
+            xyz[2] = (key.z + 0.5F) * resolution_;
+            ++xyz;
+        }
     }
     pub->publish(cloud);
-    // 两个定时器共用这份 header，这里不清掉，否则先运行的那个会让另一个直接返回。
+    // 三个定时器共用这份 header，这里不清掉，否则先运行的那个会让其余定时器直接返回。
 
     // 射线积分才需要雷达原点。保留原点诊断，TF 暂缺时仍可发布端点占据图。
     try {

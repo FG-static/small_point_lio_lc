@@ -77,6 +77,9 @@ TEST_F(TSDFMappingTest, AccumulatesHitsAndRetainsSnapshotWithoutTF) {
     auto publisher = probe->create_publisher<Cloud>(input, rclcpp::SensorDataQoS());
     const auto qos = rclcpp::QoS(1).reliable().transient_local();
     Cloud::ConstSharedPtr map;
+    Cloud::ConstSharedPtr empty_surface;
+    auto surface_reader = probe->create_subscription<Cloud>(
+        "/tsdf/surface_cloud", qos, [&](Cloud::ConstSharedPtr msg) { empty_surface = msg; });
     auto reader = probe->create_subscription<Cloud>(
         output, qos, [&](Cloud::ConstSharedPtr msg) { map = msg; });
     ASSERT_TRUE(waitUntil([&] { return publisher->get_subscription_count() > 0; }));
@@ -105,6 +108,13 @@ TEST_F(TSDFMappingTest, AccumulatesHitsAndRetainsSnapshotWithoutTF) {
         {0.25F, 0.25F, 0.25F}, {-0.25F, 0.25F, 0.25F}, {0.75F, -0.75F, 1.25F}};
     EXPECT_EQ(centers(*map), expected);
 
+    // 没有雷达 TF 时端点仍然占据，但无法计算 TSDF。表面快照应为空且格式有效。
+    ASSERT_TRUE(waitUntil([&] { return empty_surface && empty_surface->header == first.header; }));
+    EXPECT_EQ(empty_surface->width, 0u);
+    EXPECT_EQ(empty_surface->height, 1u);
+    EXPECT_TRUE(empty_surface->data.empty());
+    EXPECT_EQ(empty_surface->fields.size(), 3u);
+
     const auto second = makeCloud(3, {{-0.1F, 0.1F, 0.1F}, {0.0F, 0.0F, -0.1F}});
     publisher->publish(second);
     ASSERT_TRUE(waitUntil([&] { return map->header.stamp.sec == 3; }));
@@ -122,14 +132,13 @@ TEST_F(TSDFMappingTest, AccumulatesHitsAndRetainsSnapshotWithoutTF) {
     EXPECT_EQ(centers(*retained), expected);
 }
 
-TEST_F(TSDFMappingTest, PublishesSurfaceNearHitWhenLidarTfExists) {
+TEST_F(TSDFMappingTest, PublishesInterpolatedSurfaceAcrossBlockBoundary) {
     const std::string input = "/tsdf_surface_test/input";
-    const std::string surface = "/tsdf_surface_test/surface";
+    const std::string surface = "/tsdf/surface_cloud";
     rclcpp::NodeOptions options;
     options.parameter_overrides({
         rclcpp::Parameter("cloud_topic", input),
-        rclcpp::Parameter("surface_voxels_topic", surface),
-        rclcpp::Parameter("resolution", 0.5),
+        rclcpp::Parameter("resolution", 0.2),
         rclcpp::Parameter("truncation_distance", 0.4)});
     auto mapper = std::make_shared<TSDFMappingNode>(options);
     auto probe = std::make_shared<rclcpp::Node>("tsdf_surface_probe");
@@ -159,23 +168,23 @@ TEST_F(TSDFMappingTest, PublishesSurfaceNearHitWhenLidarTfExists) {
         [&](Cloud::ConstSharedPtr msg) { map = msg; });
     ASSERT_TRUE(waitUntil([&] { return publisher->get_subscription_count() > 0; }));
 
-    const auto cloud = makeCloud(4, {{2.0F, 0.0F, 0.0F}});
-    for (int i = 0; i < 10 && !(map && map->width > 0); ++i) {
+    // 单条 +X 射线。x=1.50 和 1.70 的 TSDF 异号，交点应为 1.56，
+    // y、z 保持所在列的中心 0.10。旧的近零带筛选会错误返回 x=1.50。
+    const auto cloud = makeCloud(4, {{1.56F, 0.0F, 0.0F}});
+    for (int i = 0; i < 3 && !(map && map->width > 0); ++i) {
         publisher->publish(cloud);
         waitUntil([&] { return map && map->width > 0; });
     }
     ASSERT_TRUE(map);
-    ASSERT_GT(map->width, 0u);
-
-    bool near_hit = false;
-    for (const auto & center : centers(*map)) {
-        if (std::abs(center[0] - 2.0F) <= 0.5F &&
-            std::abs(center[1]) <= 0.5F &&
-            std::abs(center[2]) <= 0.5F) {
-            near_hit = true;
-        }
-    }
-    EXPECT_TRUE(near_hit);
+    ASSERT_EQ(map->width, 1u);
+    EXPECT_EQ(map->header, cloud.header);
+    EXPECT_EQ(map->height, 1u);
+    EXPECT_EQ(map->row_step, map->data.size());
+    EXPECT_TRUE(map->is_dense);
+    const auto crossing = *centers(*map).begin();
+    EXPECT_NEAR(crossing[0], 1.56, 1e-6);
+    EXPECT_NEAR(crossing[1], 0.10, 1e-6);
+    EXPECT_NEAR(crossing[2], 0.10, 1e-6);
 }
 
 }  // namespace

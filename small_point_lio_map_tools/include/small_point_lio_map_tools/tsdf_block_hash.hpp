@@ -82,6 +82,7 @@ inline int linearIndex(int local_x, int local_y, int local_z) {
 
 struct TsdfBlock {
     std::array<TsdfVoxel, kTsdfBlockVolume> voxels{};
+    // 与 voxels 共用下标。true 表示该位置曾被 touch()，实际观测还要看 weight。
     std::array<bool, kTsdfBlockVolume> occupied{};
 };
 
@@ -92,16 +93,26 @@ public:
         
         const BlockKey block = blockKeyOf(key);
         TsdfBlock & data = blocks_[block];
-        const int index = linearIndex(
-            localIndexOf(key.x, block.x),
-            localIndexOf(key.y, block.y),
-            localIndexOf(key.z, block.z));
+        const int index = indexInBlock(key, block);
         if (!data.occupied[index]) {
             
             data.occupied[index] = true;
             ++voxel_count_;
         }
         return data.voxels[index];
+    }
+
+    // 以全局体素索引查询邻居。即使当前格在块的最右侧，x+1 也会自动定位到下一块。
+    // 查询缺失位置时不能调用 touch()，否则会边遍历边创建空块，甚至使迭代器失效。
+    [[nodiscard]] const TsdfVoxel * find(const VoxelKey & key) const {
+        
+        const BlockKey block = blockKeyOf(key);
+        const auto it = blocks_.find(block);
+        if (it == blocks_.end()) return nullptr;
+
+        const TsdfBlock & data = it->second;
+        const int index = indexInBlock(key, block);
+        return data.occupied[index] ? &data.voxels[index] : nullptr;
     }
 
     [[nodiscard]] std::size_t blockCount() const { return blocks_.size(); }
@@ -135,6 +146,14 @@ public:
     }
 
 private:
+    // 读写共用同一个地址计算，把全局坐标转换成块内数组下标。
+    static int indexInBlock(const VoxelKey & key, const BlockKey & block) {
+        return linearIndex(
+            localIndexOf(key.x, block.x),
+            localIndexOf(key.y, block.y),
+            localIndexOf(key.z, block.z));
+    }
+
     std::unordered_map<BlockKey, TsdfBlock, BlockKeyHash> blocks_;
     std::size_t voxel_count_{0};
 };
